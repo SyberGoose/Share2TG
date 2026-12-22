@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Основная тема приложения на базе Material 3 с поддержкой системной тёмной темы -->
+    <style name="Theme.Share2TG" parent="Theme.Material3.DayNight.NoActionBar" />
+
+    <!-- Прозрачная тема для всплывающей шторки поверх YouTube и X -->
+    <style name="Theme.Share2TG.Transparent" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowContentOverlay">@null</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:backgroundDimEnabled">true</item>
+    </style>
+</resources>

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Открывает для FileProvider исключительно изолированную подпапку временного кэша -->
+<paths>
+    <cache-path
+        name="media_tmp"
+        path="media_tmp/" />
+</paths>
