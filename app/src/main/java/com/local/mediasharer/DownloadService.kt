@@ -211,8 +211,24 @@ class DownloadService : Service() {
                         }
                     }
                     is ParsedLink.Twitter -> {
-                        registerActiveState(taskId, jobDir, null)
-                        ExtractionResult.Failure("Обработчик X (Twitter) будет подключён на Этапе 4.")
+                        val extractor = TwitterExtractor(App.instance)
+                        registerActiveState(taskId, jobDir) { extractor.cancelActive() }
+                        extractor.extract(parsed, jobDir) { progress ->
+                            if (!isTaskCurrent(taskId)) return@extract
+                            DownloadStateBus.update(
+                                TaskUiState.Running(
+                                    taskId = taskId,
+                                    sourceLabel = sourceLabel,
+                                    stageText = progress.stageText,
+                                    progressPercent = progress.progressPercent
+                                )
+                            )
+                            updateNotification(
+                                text = "$sourceLabel — ${progress.stageText}",
+                                progressPercent = progress.progressPercent,
+                                force = false
+                            )
+                        }
                     }
                     is ParsedLink.Unsupported -> {
                         ExtractionResult.Failure(parsed.reason)
