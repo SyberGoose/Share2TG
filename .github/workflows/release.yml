@@ -1,0 +1,112 @@
+name: Publish Release APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: "Версия в формате X.Y.Z (например, 1.0.0)"
+        required: true
+        type: string
+      release_notes:
+        description: "Что нового в этом обновлении (отобразится пользователям в приложении)"
+        required: true
+        type: string
+
+# Право на создание тегов и публикацию релизов в этом репозитории
+permissions:
+  contents: write
+
+jobs:
+  publish-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Проверка формата версии и вычисление монотонного versionCode (X*10000 + Y*100 + Z)
+      - name: Validate version and secrets
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version_name }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [[ ! "$INPUT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Ошибка: неверный формат версии '$INPUT_VERSION'. Используйте X.Y.Z (например, 1.0.0)."
+            exit 1
+          fi
+
+          IFS='.' read -r MAJOR MINOR PATCH <<< "$INPUT_VERSION"
+          if (( 10#$MINOR >= 100 || 10#$PATCH >= 100 )); then
+            echo "Ошибка: минорная и патч-версия должны быть меньше 100."
+            exit 1
+          fi
+
+          if [[ -z "$KEYSTORE_BASE64" || -z "$KEYSTORE_PASSWORD" || -z "$KEY_ALIAS" || -z "$KEY_PASSWORD" ]]; then
+            echo "Ошибка: не заполнены все 4 секрета подписи в Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+          VERSION_CODE=$(( 10#$MAJOR * 10000 + 10#$MINOR * 100 + 10#$PATCH ))
+          echo "APP_VERSION_NAME=$INPUT_VERSION" >> "$GITHUB_ENV"
+          echo "APP_VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
+          echo "Подготовлена сборка v$INPUT_VERSION (versionCode=$VERSION_CODE)"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      # Декодирование постоянного ключа подписи во временную директорию раннера (вне папки репозитория)
+      - name: Decode release keystore
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$RUNNER_TEMP/release.jks"
+          echo "KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+
+      - name: Build signed Release APK
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      # Проверка наличия подписанного APK и публикация в GitHub Releases через встроенный GitHub CLI
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+        run: |
+          APK_SRC="app/build/outputs/apk/release/app-release.apk"
+          if [[ ! -f "$APK_SRC" ]]; then
+            echo "Ошибка: подписанный файл $APK_SRC не найден."
+            exit 1
+          fi
+
+          APK_OUT="$RUNNER_TEMP/Share2TG-v${APP_VERSION_NAME}.apk"
+          cp "$APK_SRC" "$APK_OUT"
+          printf '%s\n' "$RELEASE_NOTES" > "$RUNNER_TEMP/release_notes.md"
+
+          gh release create "v${APP_VERSION_NAME}" \
+            "$APK_OUT" \
+            --title "Share2TG v${APP_VERSION_NAME}" \
+            --notes-file "$RUNNER_TEMP/release_notes.md" \
+            --target "$GITHUB_SHA"
+
+      # Гарантированное удаление временного файла ключа с раннера после завершения
+      - name: Cleanup keystore
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/release.jks"

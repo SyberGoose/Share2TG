@@ -1,0 +1,22 @@
+# Ключи подписи и сертификаты (никогда не коммитить в репозиторий)
+*.jks
+*.keystore
+*.p12
+*.b64
+key.properties
+
+# Артефакты сборки Gradle и Android
+.gradle/
+build/
+app/build/
+local.properties
+*.apk
+*.aab
+
+# Файлы редакторов и ОС
+.idea/
+.vscode/
+*.iml
+Thumbs.db
+Desktop.ini
+.DS_Store
