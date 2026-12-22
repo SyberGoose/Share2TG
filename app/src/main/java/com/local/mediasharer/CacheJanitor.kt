@@ -17,30 +17,34 @@ class CacheJanitor(context: Context) {
      * Создаёт изолированную рабочую директорию для одной задачи загрузки с маркером активного процесса.
      * Перед созданием очищает устаревшие и незавершённые сессии.
      */
-    fun createJobDir(): File = synchronized(lock) {
-        ensureBaseDir()
-        cleanupStaleLocked(activeJobDir = null, keepCompletedCount = 0)
+    fun createJobDir(): File {
+        return synchronized(lock) {
+            ensureBaseDir()
+            cleanupStaleLocked(activeJobDir = null, keepCompletedCount = 0)
 
-        val jobDir = File(baseDir, "$JOB_PREFIX${System.currentTimeMillis()}")
-        if (!jobDir.mkdirs() && !jobDir.exists()) {
-            throw IllegalStateException("Не удалось создать временную папку кэша")
+            val jobDir = File(baseDir, "$JOB_PREFIX${System.currentTimeMillis()}")
+            if (!jobDir.mkdirs() && !jobDir.exists()) {
+                throw IllegalStateException("Не удалось создать временную папку кэша")
+            }
+
+            // Маркер позволяет отличить аварийно прерванную загрузку (разряд батареи / краш) при следующем старте
+            File(jobDir, IN_PROGRESS_MARKER).writeText("1")
+            jobDir
         }
-
-        // Маркер позволяет отличить аварийно прерванную загрузку (разряд батареи / краш) при следующем старте
-        File(jobDir, IN_PROGRESS_MARKER).writeText("1")
-        jobDir
     }
 
     /**
      * Снимает маркер активной загрузки после успешного формирования итоговых файлов.
      * Временные фрагменты yt-dlp (.part, .ytdl, .temp) удаляются сразу.
      */
-    fun markJobCompleted(jobDir: File) = synchronized(lock) {
-        if (!isInsideBaseDir(jobDir) || !jobDir.exists()) return
-        File(jobDir, IN_PROGRESS_MARKER).delete()
-        jobDir.listFiles()?.forEach { file ->
-            if (isTempFragment(file.name)) {
-                file.delete()
+    fun markJobCompleted(jobDir: File) {
+        synchronized(lock) {
+            if (!isInsideBaseDir(jobDir) || !jobDir.exists()) return@synchronized
+            File(jobDir, IN_PROGRESS_MARKER).delete()
+            jobDir.listFiles()?.forEach { file ->
+                if (isTempFragment(file.name)) {
+                    file.delete()
+                }
             }
         }
     }
@@ -48,28 +52,33 @@ class CacheJanitor(context: Context) {
     /**
      * Немедленно удаляет папку конкретной задачи (вызывается при отмене или ошибке загрузки).
      */
-    fun deleteJobDir(jobDir: File?) = synchronized(lock) {
-        if (jobDir == null || !isInsideBaseDir(jobDir)) return
-        jobDir.deleteRecursively()
+    fun deleteJobDir(jobDir: File?) {
+        synchronized(lock) {
+            if (jobDir == null || !isInsideBaseDir(jobDir)) return@synchronized
+            jobDir.deleteRecursively()
+        }
     }
 
     /**
      * Очищает незавершённые сессии, просроченные файлы (старше TTL) и лишние старые загрузки.
      */
-    fun cleanupStale(activeJobDir: File? = null, keepCompletedCount: Int = MAX_RETAINED_COMPLETED_JOBS) =
+    fun cleanupStale(activeJobDir: File? = null, keepCompletedCount: Int = MAX_RETAINED_COMPLETED_JOBS) {
         synchronized(lock) {
             ensureBaseDir()
             cleanupStaleLocked(activeJobDir, keepCompletedCount)
         }
+    }
 
     /**
      * Принудительно очищает весь временный кэш приложения (например, из экрана настроек).
      */
-    fun clearAll() = synchronized(lock) {
-        if (!baseDir.exists()) return
-        baseDir.listFiles()?.forEach { entry ->
-            if (entry.name != NOMEDIA_FILE && isInsideBaseDir(entry)) {
-                entry.deleteRecursively()
+    fun clearAll() {
+        synchronized(lock) {
+            if (!baseDir.exists()) return@synchronized
+            baseDir.listFiles()?.forEach { entry ->
+                if (entry.name != NOMEDIA_FILE && isInsideBaseDir(entry)) {
+                    entry.deleteRecursively()
+                }
             }
         }
     }
@@ -77,12 +86,14 @@ class CacheJanitor(context: Context) {
     /**
      * Возвращает текущий объём временных файлов приложения в мегабайтах.
      */
-    fun getCacheSizeMb(): Double = synchronized(lock) {
-        if (!baseDir.exists()) return 0.0
-        val bytes = baseDir.walkTopDown()
-            .filter { it.isFile && it.name != NOMEDIA_FILE }
-            .sumOf { it.length() }
-        bytes / (1024.0 * 1024.0)
+    fun getCacheSizeMb(): Double {
+        return synchronized(lock) {
+            if (!baseDir.exists()) return@synchronized 0.0
+            val bytes = baseDir.walkTopDown()
+                .filter { it.isFile && it.name != NOMEDIA_FILE }
+                .sumOf { it.length() }
+            bytes / (1024.0 * 1024.0)
+        }
     }
 
     /**
