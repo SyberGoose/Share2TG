@@ -1,0 +1,859 @@
+package com.local.mediasharer
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Извлекает посты X (Twitter): видео, GIF (с конвертацией animated_gif -> .gif через ffmpeg),
+ * изображения и PNG-карточки текста с контекстом родительского ответа и цитаты.
+ */
+class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitter> {
+
+    private val cancelled = AtomicBoolean(false)
+    private val activeCall = AtomicReference<Call?>(null)
+    private val activeProcess = AtomicReference<Process?>(null)
+    private val activeYtdlpId = AtomicReference<String?>(null)
+
+    override suspend fun extract(
+        link: ParsedLink.Twitter,
+        jobDir: File,
+        onProgress: (ExtractionProgress) -> Unit
+    ): ExtractionResult = withContext(Dispatchers.IO) {
+        cancelled.set(false)
+
+        if (!app.isNetworkAvailable()) {
+            return@withContext ExtractionResult.Failure("Нет подключения к интернету. Проверьте сеть или VPN.")
+        }
+
+        val maxSizeMb = app.prefs.maxFileSize.mb
+        val requiredFreeMb = maxSizeMb + 80
+        if (!app.cacheJanitor.hasEnoughFreeSpace(requiredFreeMb)) {
+            return@withContext ExtractionResult.Failure(
+                "Недостаточно свободной памяти на телефоне (требуется от $requiredFreeMb МБ)."
+            )
+        }
+
+        val client = app.buildHttpClient()
+        onProgress(ExtractionProgress("Загрузка данных поста X..."))
+
+        val mainTweet = fetchTweetMetadata(client, link.tweetId)
+        if (cancelled.get()) return@withContext ExtractionResult.Cancelled
+
+        // Если оба публичных JSON-шлюза недоступны, пробуем извлечь видео/GIF напрямую через yt-dlp
+        if (mainTweet == null) {
+            onProgress(ExtractionProgress("Резервная загрузка медиа X..."))
+            return@withContext fallbackToYtdlpOnly(link, jobDir, maxSizeMb, onProgress)
+        }
+
+        // Подгружаем 1 уровень родительского поста, если текущий твит является ответом (reply)
+        val parentTweet = mainTweet.replyingToStatusId?.let { parentId ->
+            if (cancelled.get()) return@withContext ExtractionResult.Cancelled
+            onProgress(ExtractionProgress("Загрузка поста, на который дан ответ..."))
+            fetchTweetMetadata(client, parentId)
+        }
+        if (cancelled.get()) return@withContext ExtractionResult.Cancelled
+
+        val shouldRenderCard = mainTweet.text.isNotBlank() ||
+            mainTweet.quote != null ||
+            parentTweet != null ||
+            !mainTweet.replyingToHandle.isNullOrBlank() ||
+            mainTweet.media.isEmpty()
+
+        val downloadedMediaFiles = mutableListOf<File>()
+        var allMediaAreImages = true
+
+        if (mainTweet.media.isNotEmpty()) {
+            val totalMedia = mainTweet.media.size
+            for ((idx, item) in mainTweet.media.withIndex()) {
+                if (cancelled.get()) return@withContext ExtractionResult.Cancelled
+                val labelIndex = if (totalMedia > 1) " (${idx + 1}/$totalMedia)" else ""
+
+                when (item.type) {
+                    TweetMediaType.PHOTO -> {
+                        onProgress(ExtractionProgress("Загрузка фото$labelIndex..."))
+                        val file = File(jobDir, "photo_${idx + 1}.jpg")
+                        if (downloadBinary(client, item.url, file, maxBytes = 25L * 1024 * 1024)) {
+                            downloadedMediaFiles += file
+                        }
+                    }
+                    TweetMediaType.VIDEO -> {
+                        allMediaAreImages = false
+                        onProgress(ExtractionProgress("Загрузка видео X$labelIndex..."))
+                        val file = File(jobDir, "video_${idx + 1}.mp4")
+                        val maxBytes = maxSizeMb.toLong() * 1024L * 1024L
+                        val directOk = downloadBinary(client, item.url, file, maxBytes) { pct ->
+                            onProgress(ExtractionProgress("Загрузка видео X$labelIndex: $pct%", pct))
+                        }
+                        if (directOk) {
+                            downloadedMediaFiles += file
+                        } else if (!cancelled.get()) {
+                            file.delete()
+                            // Точечный резерв через yt-dlp при обрыве прямой загрузки видео
+                            val ytdlpFile = downloadViaYtdlp(link.canonicalUrl, jobDir, maxSizeMb, onProgress)
+                            if (ytdlpFile != null) {
+                                downloadedMediaFiles += ytdlpFile
+                            }
+                        }
+                    }
+                    TweetMediaType.GIF -> {
+                        allMediaAreImages = false
+                        onProgress(ExtractionProgress("Загрузка GIF$labelIndex..."))
+                        val rawMp4 = File(jobDir, "gif_src_${idx + 1}.mp4")
+                        val maxBytes = maxSizeMb.toLong() * 1024L * 1024L
+                        val directOk = downloadBinary(client, item.url, rawMp4, maxBytes) { pct ->
+                            onProgress(ExtractionProgress("Загрузка GIF$labelIndex: $pct%", pct))
+                        }
+                        val sourceMp4 = if (directOk) {
+                            rawMp4
+                        } else if (!cancelled.get()) {
+                            rawMp4.delete()
+                            downloadViaYtdlp(link.canonicalUrl, jobDir, maxSizeMb, onProgress)
+                        } else {
+                            null
+                        }
+
+                        if (sourceMp4 != null && !cancelled.get()) {
+                            if (app.prefs.convertTwitterGif) {
+                                onProgress(ExtractionProgress("Подготовка GIF для Telegram$labelIndex..."))
+                                val gifOut = File(jobDir, "anim_${idx + 1}.gif")
+                                val converted = convertMp4ToGif(sourceMp4, gifOut)
+                                if (converted) {
+                                    sourceMp4.delete()
+                                    downloadedMediaFiles += gifOut
+                                } else {
+                                    gifOut.delete()
+                                    downloadedMediaFiles += sourceMp4
+                                }
+                            } else {
+                                downloadedMediaFiles += sourceMp4
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (cancelled.get()) return@withContext ExtractionResult.Cancelled
+
+        var cardFile: File? = null
+        var clipboardFallback: String? = null
+
+        if (shouldRenderCard) {
+            onProgress(ExtractionProgress("Отрисовка карточки поста..."))
+            val rendered = renderCardSafely(client, mainTweet, parentTweet, jobDir)
+            cardFile = rendered.file
+            if (rendered.wasTruncated) {
+                clipboardFallback = buildFullClipboardText(mainTweet, parentTweet)
+            }
+        }
+
+        if (cancelled.get()) return@withContext ExtractionResult.Cancelled
+
+        val allFiles = buildList {
+            if (cardFile != null) add(cardFile)
+            addAll(downloadedMediaFiles)
+        }
+
+        if (allFiles.isEmpty()) {
+            return@withContext ExtractionResult.Failure(
+                "Не удалось загрузить содержимое поста X. Возможно, пост удалён, закрыт или имеет ограничение 18+."
+            )
+        }
+
+        val payload = if (allFiles.size == 1) {
+            val single = allFiles.first()
+            SharePayload.SingleFile(
+                file = single,
+                mimeType = mimeTypeForFile(single),
+                clipboardFallbackText = clipboardFallback
+            )
+        } else {
+            val groupMime = if (allMediaAreImages) "image/*" else "*/*"
+            SharePayload.MultipleFiles(
+                files = allFiles,
+                mimeType = groupMime,
+                clipboardFallbackText = clipboardFallback
+            )
+        }
+
+        ExtractionResult.Success(
+            payload = payload,
+            summaryText = buildSummaryLabel(cardFile != null, downloadedMediaFiles)
+        )
+    }
+
+    override fun cancelActive() {
+        cancelled.set(true)
+        activeCall.getAndSet(null)?.cancel()
+        activeProcess.getAndSet(null)?.destroyForcibly()
+        val pid = activeYtdlpId.getAndSet(null)
+        if (pid != null) {
+            runCatching { YoutubeDL.getInstance().destroyProcessById(pid) }
+        }
+    }
+
+    /**
+     * Каскад получения метаданных поста X: FixTweet API -> резервный vxTwitter API.
+     */
+    private fun fetchTweetMetadata(client: OkHttpClient, tweetId: String): TweetMeta? {
+        val fromFx = fetchFromFxTwitter(client, tweetId)
+        if (fromFx != null) return fromFx
+        if (cancelled.get()) return null
+        return fetchFromVxTwitter(client, tweetId)
+    }
+
+    private fun fetchFromFxTwitter(client: OkHttpClient, tweetId: String): TweetMeta? {
+        val body = executeGetText(client, "https://api.fxtwitter.com/status/$tweetId") ?: return null
+        return runCatching {
+            val root = JSONObject(body)
+            val tweetObj = root.optJSONObject("tweet") ?: return null
+            parseFxTweetObject(tweetObj)
+        }.getOrNull()
+    }
+
+    private fun parseFxTweetObject(obj: JSONObject): TweetMeta {
+        val author = obj.optJSONObject("author")
+        val authorName = author?.optCleanString("name") ?: "X User"
+        val authorHandle = author?.optCleanString("screen_name") ?: "x"
+        val avatarUrl = author?.optCleanString("avatar_url")
+
+        val rawText = obj.optCleanString("text").orEmpty()
+        val mediaItems = parseFxMedia(obj.optJSONObject("media"))
+        val quoteMeta = obj.optJSONObject("quote")?.let { parseFxTweetObject(it) }
+
+        return TweetMeta(
+            id = obj.optCleanString("id").orEmpty(),
+            authorName = authorName,
+            authorHandle = authorHandle,
+            avatarUrl = avatarUrl,
+            text = cleanTweetText(rawText, hasMediaOrQuote = mediaItems.isNotEmpty() || quoteMeta != null),
+            dateLabel = formatTwitterDate(obj.optCleanString("created_at")),
+            replyingToHandle = obj.optCleanString("replying_to"),
+            replyingToStatusId = obj.optCleanString("replying_to_status"),
+            quote = quoteMeta,
+            media = mediaItems
+        )
+    }
+
+    private fun parseFxMedia(mediaObj: JSONObject?): List<TweetMediaItem> {
+        if (mediaObj == null) return emptyList()
+        val result = mutableListOf<TweetMediaItem>()
+        val targetHeight = app.prefs.videoQuality.maxHeight
+
+        val allArr = mediaObj.optJSONArray("all")
+        if (allArr != null && allArr.length() > 0) {
+            for (i in 0 until allArr.length()) {
+                val item = allArr.optJSONObject(i) ?: continue
+                parseFxMediaItem(item, targetHeight)?.let { result += it }
+            }
+            return result.take(MAX_MEDIA_ITEMS)
+        }
+
+        // Резервный разбор раздельных массивов photos и videos
+        mediaObj.optJSONArray("photos")?.let { photos ->
+            for (i in 0 until photos.length()) {
+                val item = photos.optJSONObject(i) ?: continue
+                val url = item.optCleanString("url") ?: continue
+                result += TweetMediaItem(TweetMediaType.PHOTO, url, url)
+            }
+        }
+        mediaObj.optJSONArray("videos")?.let { videos ->
+            for (i in 0 until videos.length()) {
+                val item = videos.optJSONObject(i) ?: continue
+                parseFxMediaItem(item, targetHeight)?.let { result += it }
+            }
+        }
+        return result.take(MAX_MEDIA_ITEMS)
+    }
+
+    private fun parseFxMediaItem(item: JSONObject, targetHeight: Int): TweetMediaItem? {
+        val rawType = item.optCleanString("type")?.lowercase() ?: return null
+        val thumb = item.optCleanString("thumbnail_url")
+        return when (rawType) {
+            "photo", "image" -> {
+                val url = item.optCleanString("url") ?: return null
+                TweetMediaItem(TweetMediaType.PHOTO, url, thumb ?: url)
+            }
+            "gif", "animated_gif" -> {
+                val url = pickBestMp4Variant(item.optJSONArray("variants"), targetHeight)
+                    ?: item.optCleanString("url")
+                    ?: return null
+                TweetMediaItem(TweetMediaType.GIF, url, thumb)
+            }
+            "video" -> {
+                val url = pickBestMp4Variant(item.optJSONArray("variants"), targetHeight)
+                    ?: item.optCleanString("url")
+                    ?: return null
+                TweetMediaItem(TweetMediaType.VIDEO, url, thumb)
+            }
+            else -> null
+        }
+    }
+
+    /**
+     * Выбирает оптимальный MP4-поток с учётом выбранного качества (720p / 1080p).
+     */
+    private fun pickBestMp4Variant(variants: JSONArray?, targetHeight: Int): String? {
+        if (variants == null || variants.length() == 0) return null
+        val mp4Candidates = mutableListOf<Pair<Int, String>>()
+
+        for (i in 0 until variants.length()) {
+            val v = variants.optJSONObject(i) ?: continue
+            val contentType = v.optCleanString("content_type").orEmpty().lowercase()
+            val url = v.optCleanString("url") ?: continue
+            if ("mp4" in contentType || url.contains(".mp4", ignoreCase = true)) {
+                val bitrate = v.optInt("bitrate", 0)
+                mp4Candidates += bitrate to url
+            }
+        }
+        if (mp4Candidates.isEmpty()) return null
+
+        val sorted = mp4Candidates.sortedBy { it.first }
+        // Для 720p избегаем самого тяжёлого варианта, если доступно несколько уровней битрейта
+        return if (targetHeight <= 720 && sorted.size >= 3) {
+            sorted[sorted.size - 2].second
+        } else {
+            sorted.last().second
+        }
+    }
+
+    private fun fetchFromVxTwitter(client: OkHttpClient, tweetId: String): TweetMeta? {
+        val body = executeGetText(client, "https://api.vxtwitter.com/Twitter/status/$tweetId") ?: return null
+        return runCatching {
+            val obj = JSONObject(body)
+            if (obj.optCleanString("tweetID") == null && obj.optCleanString("text") == null) {
+                return null
+            }
+            parseVxTweetObject(obj)
+        }.getOrNull()
+    }
+
+    private fun parseVxTweetObject(obj: JSONObject): TweetMeta {
+        val mediaItems = mutableListOf<TweetMediaItem>()
+        obj.optJSONArray("media_extended")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val url = item.optCleanString("url") ?: continue
+                val thumb = item.optCleanString("thumbnail_url")
+                val type = when (item.optCleanString("type")?.lowercase()) {
+                    "image", "photo" -> TweetMediaType.PHOTO
+                    "gif", "animated_gif" -> TweetMediaType.GIF
+                    "video" -> TweetMediaType.VIDEO
+                    else -> continue
+                }
+                mediaItems += TweetMediaItem(type, url, thumb ?: if (type == TweetMediaType.PHOTO) url else null)
+            }
+        }
+
+        val quoteObj = obj.optJSONObject("qrt")
+        val quoteMeta = quoteObj?.let { parseVxTweetObject(it) }
+        val rawText = obj.optCleanString("text").orEmpty()
+
+        return TweetMeta(
+            id = obj.optCleanString("tweetID").orEmpty(),
+            authorName = obj.optCleanString("user_name") ?: "X User",
+            authorHandle = obj.optCleanString("user_screen_name") ?: "x",
+            avatarUrl = obj.optCleanString("user_profile_image_url"),
+            text = cleanTweetText(rawText, hasMediaOrQuote = mediaItems.isNotEmpty() || quoteMeta != null),
+            dateLabel = formatTwitterDate(obj.optCleanString("date")),
+            replyingToHandle = obj.optCleanString("replyingTo"),
+            replyingToStatusId = obj.optCleanString("replyingToID"),
+            quote = quoteMeta,
+            media = mediaItems.take(MAX_MEDIA_ITEMS)
+        )
+    }
+
+    /**
+     * Загружает вспомогательные битмапы (аватары и превью цитаты), рендерит PNG и освобождает ресурсы.
+     */
+    private fun renderCardSafely(
+        client: OkHttpClient,
+        mainTweet: TweetMeta,
+        parentTweet: TweetMeta?,
+        jobDir: File
+    ): CardRenderResult {
+        val allocatedBitmaps = mutableListOf<Bitmap>()
+        fun loadTracked(url: String?, maxDim: Int): Bitmap? {
+            if (url.isNullOrBlank() || cancelled.get()) return null
+            val bmp = downloadBitmap(client, url, maxDim) ?: return null
+            allocatedBitmaps += bmp
+            return bmp
+        }
+
+        return try {
+            val mainAvatar = loadTracked(mainTweet.avatarUrl, maxDim = 256)
+            val parentModel = parentTweet?.let { p ->
+                TweetRenderModel(
+                    authorName = p.authorName,
+                    authorHandle = p.authorHandle,
+                    text = p.text,
+                    dateLabel = p.dateLabel,
+                    avatarBitmap = loadTracked(p.avatarUrl, maxDim = 200)
+                )
+            }
+            val quoteModel = mainTweet.quote?.let { q ->
+                TweetRenderModel(
+                    authorName = q.authorName,
+                    authorHandle = q.authorHandle,
+                    text = q.text,
+                    dateLabel = q.dateLabel,
+                    avatarBitmap = loadTracked(q.avatarUrl, maxDim = 160)
+                )
+            }
+            val quoteThumbUrl = mainTweet.quote?.media?.firstOrNull()?.let { it.thumbnailUrl ?: it.url }
+            val quoteThumb = if (mainTweet.quote?.media?.firstOrNull()?.type == TweetMediaType.PHOTO ||
+                mainTweet.quote?.media?.firstOrNull()?.thumbnailUrl != null
+            ) {
+                loadTracked(quoteThumbUrl, maxDim = 1000)
+            } else {
+                null
+            }
+
+            val mediaBadge = when {
+                mainTweet.media.isEmpty() -> null
+                mainTweet.media.any { it.type == TweetMediaType.VIDEO } -> "прикреплено видео"
+                mainTweet.media.any { it.type == TweetMediaType.GIF } -> "прикреплена GIF"
+                mainTweet.media.size == 1 -> "прикреплено фото"
+                else -> "прикреплено фото: ${mainTweet.media.size}"
+            }
+
+            val renderModel = TweetRenderModel(
+                authorName = mainTweet.authorName,
+                authorHandle = mainTweet.authorHandle,
+                text = mainTweet.text,
+                dateLabel = mainTweet.dateLabel,
+                avatarBitmap = mainAvatar,
+                replyingToHandle = mainTweet.replyingToHandle,
+                parentTweet = parentModel,
+                quoteTweet = quoteModel,
+                quoteThumbnail = quoteThumb,
+                mediaBadgeLabel = mediaBadge
+            )
+
+            TweetCardRenderer.renderToFile(renderModel, File(jobDir, "tweet_card.png"))
+        } finally {
+            allocatedBitmaps.forEach { bmp ->
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+        }
+    }
+
+    /**
+     * Выполняет GET-запрос и возвращает тело ответа как строку (с поддержкой немедленной отмены).
+     */
+    private fun executeGetText(client: OkHttpClient, url: String): String? {
+        if (cancelled.get()) return null
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", HTTP_USER_AGENT)
+            .header("Accept", "application/json")
+            .build()
+
+        val call = client.newCall(request)
+        activeCall.set(call)
+        return try {
+            call.execute().use { response ->
+                if (!response.isSuccessful) return null
+                response.body?.string()
+            }
+        } catch (_: IOException) {
+            null
+        } finally {
+            activeCall.compareAndSet(call, null)
+        }
+    }
+
+    /**
+     * Скачивает бинарный файл потоково с жёстким контролем лимита размера и прогресса.
+     */
+    private fun downloadBinary(
+        client: OkHttpClient,
+        url: String,
+        targetFile: File,
+        maxBytes: Long,
+        onPercent: ((Int) -> Unit)? = null
+    ): Boolean {
+        if (cancelled.get()) return false
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", HTTP_USER_AGENT)
+            .build()
+
+        val call = client.newCall(request)
+        activeCall.set(call)
+        return try {
+            call.execute().use { response ->
+                if (!response.isSuccessful) return false
+                val body = response.body ?: return false
+                val contentLength = body.contentLength()
+                if (contentLength > maxBytes) return false
+
+                var totalRead = 0L
+                var lastPct = -1
+                val buffer = ByteArray(16 * 1024)
+
+                body.byteStream().use { input ->
+                    FileOutputStream(targetFile).use { output ->
+                        while (true) {
+                            if (cancelled.get()) return false
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            totalRead += read
+                            if (totalRead > maxBytes) return false
+                            output.write(buffer, 0, read)
+
+                            if (onPercent != null && contentLength > 0L) {
+                                val pct = ((totalRead * 100L) / contentLength).toInt().coerceIn(0, 100)
+                                if (pct != lastPct) {
+                                    lastPct = pct
+                                    onPercent(pct)
+                                }
+                            }
+                        }
+                    }
+                }
+                totalRead > 0L
+            }
+        } catch (_: Exception) {
+            targetFile.delete()
+            false
+        } finally {
+            activeCall.compareAndSet(call, null)
+        }
+    }
+
+    /**
+     * Загружает и масштабирует изображение (аватар или миниатюру цитаты) с защитой от OOM.
+     */
+    private fun downloadBitmap(client: OkHttpClient, url: String, maxDim: Int): Bitmap? {
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", HTTP_USER_AGENT)
+            .build()
+        val call = client.newCall(request)
+        activeCall.set(call)
+        return try {
+            call.execute().use { response ->
+                if (!response.isSuccessful) return null
+                val bytes = response.body?.bytes() ?: return null
+                if (bytes.isEmpty() || bytes.size > 8 * 1024 * 1024) return null
+
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+                var sampleSize = 1
+                while (bounds.outWidth / sampleSize > maxDim * 2 || bounds.outHeight / sampleSize > maxDim * 2) {
+                    sampleSize *= 2
+                }
+                val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            activeCall.compareAndSet(call, null)
+        }
+    }
+
+    /**
+     * Резервная ветка: если JSON-шлюзы недоступны, пробует извлечь видео/GIF поста напрямую через yt-dlp.
+     */
+    private suspend fun fallbackToYtdlpOnly(
+        link: ParsedLink.Twitter,
+        jobDir: File,
+        maxSizeMb: Int,
+        onProgress: (ExtractionProgress) -> Unit
+    ): ExtractionResult {
+        val videoFile = downloadViaYtdlp(link.canonicalUrl, jobDir, maxSizeMb, onProgress)
+        if (cancelled.get()) return ExtractionResult.Cancelled
+        if (videoFile != null) {
+            return ExtractionResult.Success(
+                payload = SharePayload.SingleFile(file = videoFile, mimeType = mimeTypeForFile(videoFile)),
+                summaryText = "Медиа X готово"
+            )
+        }
+        return ExtractionResult.Failure(
+            "Не удалось получить пост X. Проверьте VPN/прокси или убедитесь, что аккаунт не закрыт и пост не имеет пометки 18+."
+        )
+    }
+
+    private suspend fun downloadViaYtdlp(
+        canonicalUrl: String,
+        jobDir: File,
+        maxSizeMb: Int,
+        onProgress: (ExtractionProgress) -> Unit
+    ): File? {
+        if (app.ensureEnginesInitialized().isFailure) return null
+        if (cancelled.get()) return null
+
+        val pid = "x_${UUID.randomUUID()}"
+        activeYtdlpId.set(pid)
+
+        val outPrefix = "x_media_${System.currentTimeMillis()}"
+        val request = YoutubeDLRequest(canonicalUrl).apply {
+            addOption("--no-playlist")
+            addOption("--socket-timeout", "15")
+            addOption("--retries", "2")
+            addOption("--max-filesize", "${maxSizeMb}M")
+            addOption("-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/best")
+            addOption("--merge-output-format", "mp4")
+            addOption("-o", File(jobDir, "$outPrefix.%(ext)s").absolutePath)
+            PrefsStore.parseProxy(app.prefs.proxyUrl)?.let { parsed ->
+                addOption("--proxy", parsed.normalizedUrl)
+            }
+        }
+
+        return try {
+            YoutubeDL.getInstance().execute(request, pid) { progress, _, _ ->
+                if (!cancelled.get()) {
+                    val pct = progress.toInt()
+                    if (pct in 0..100) {
+                        onProgress(ExtractionProgress("Загрузка медиа X: $pct%", pct))
+                    }
+                }
+            }
+            if (cancelled.get()) return null
+            jobDir.listFiles()?.firstOrNull { file ->
+                file.isFile && file.name.startsWith(outPrefix) && file.length() > 0L &&
+                    !file.name.endsWith(".part") && !file.name.endsWith(".ytdl")
+            }
+        } catch (ce: CancellationException) {
+            cancelActive()
+            throw ce
+        } catch (_: Exception) {
+            null
+        } finally {
+            activeYtdlpId.compareAndSet(pid, null)
+        }
+    }
+
+    /**
+     * Конвертирует короткий MP4 (animated_gif из X) в настоящий GIF с адаптивной палитрой через ffmpeg,
+     * распакованный youtubedl-android. При сбое или превышении 25 МБ возвращает false для отката на MP4.
+     */
+    private suspend fun convertMp4ToGif(inputMp4: File, outputGif: File): Boolean {
+        if (app.ensureEnginesInitialized().isFailure) return false
+        val binary = locateFfmpegBinary(app.applicationContext) ?: return false
+        if (cancelled.get()) return false
+
+        val filterGraph = "fps=15,scale='min(480,iw)':-1:flags=lanczos," +
+            "split[s0][s1];[s0]palettegen=max_colors=128:stats_mode=diff[p];" +
+            "[s1][p]paletteuse=dither=bayer:bayer_scale=3"
+
+        val pb = ProcessBuilder(
+            binary.executable.absolutePath,
+            "-y",
+            "-i", inputMp4.absolutePath,
+            "-vf", filterGraph,
+            "-loop", "0",
+            outputGif.absolutePath
+        ).apply {
+            redirectErrorStream(true)
+            if (binary.ldLibraryPath.isNotBlank()) {
+                environment()["LD_LIBRARY_PATH"] = binary.ldLibraryPath
+            }
+        }
+
+        return try {
+            val process = pb.start()
+            activeProcess.set(process)
+
+            // Дренаж вывода предотвращает блокировку буфера процесса ffmpeg
+            val drainThread = Thread {
+                runCatching { process.inputStream.bufferedReader().use { it.readText() } }
+            }.apply { start() }
+
+            val finished = process.waitFor(25, TimeUnit.SECONDS)
+            if (!finished || cancelled.get()) {
+                process.destroyForcibly()
+                drainThread.join(500)
+                return false
+            }
+            drainThread.join(1000)
+
+            val ok = process.exitValue() == 0 &&
+                outputGif.exists() &&
+                outputGif.length() in 1L..MAX_GIF_BYTES
+            ok
+        } catch (_: Exception) {
+            false
+        } finally {
+            activeProcess.set(null)
+        }
+    }
+
+    /**
+     * Динамически находит исполняемый бинарник ffmpeg в распакованных ресурсах youtubedl-android.
+     */
+    private fun locateFfmpegBinary(context: Context): FfmpegBinary? {
+        val nativeLibDir = context.applicationInfo.nativeLibraryDir.orEmpty()
+        val unpackedRoot = File(context.noBackupFilesDir, "youtubedl-android/packages/ffmpeg")
+
+        if (unpackedRoot.exists()) {
+            val candidate = unpackedRoot.walkTopDown()
+                .firstOrNull { it.isFile && it.name == "ffmpeg" && isElfExecutable(it) }
+            if (candidate != null) {
+                if (!candidate.canExecute()) {
+                    runCatching { candidate.setExecutable(true) }
+                }
+                val libDirs = buildList {
+                    candidate.parentFile?.parentFile?.let { File(it, "lib") }
+                        ?.takeIf { it.exists() }
+                        ?.let { add(it.absolutePath) }
+                    if (nativeLibDir.isNotBlank()) add(nativeLibDir)
+                }
+                return FfmpegBinary(candidate, libDirs.joinToString(File.pathSeparator))
+            }
+        }
+
+        if (nativeLibDir.isNotBlank()) {
+            val directSo = File(nativeLibDir, "libffmpeg.so")
+            if (directSo.exists() && isElfExecutable(directSo)) {
+                return FfmpegBinary(directSo, nativeLibDir)
+            }
+        }
+        return null
+    }
+
+    private fun isElfExecutable(file: File): Boolean {
+        return runCatching {
+            file.inputStream().use { stream ->
+                val header = ByteArray(4)
+                stream.read(header) == 4 &&
+                    header[0] == 0x7F.toByte() &&
+                    header[1] == 'E'.code.toByte() &&
+                    header[2] == 'L'.code.toByte() &&
+                    header[3] == 'F'.code.toByte()
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun cleanTweetText(raw: String, hasMediaOrQuote: Boolean): String {
+        var text = raw
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .trim()
+
+        // Убираем служебные хвостовые ссылки t.co, которые X добавляет к прикреплённому медиа/цитате
+        if (hasMediaOrQuote) {
+            text = TRAILING_TCO_REGEX.replace(text, "").trim()
+        }
+        return text
+    }
+
+    private fun formatTwitterDate(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val patterns = listOf(
+            "EEE MMM dd HH:mm:ss Z yyyy",
+            "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+            "yyyy-MM-dd'T'HH:mm:ss'Z'"
+        )
+        val outFormat = SimpleDateFormat("dd.MM.yyyy · HH:mm", Locale.getDefault())
+        for (pattern in patterns) {
+            val parsed = runCatching {
+                SimpleDateFormat(pattern, Locale.US).parse(raw)
+            }.getOrNull()
+            if (parsed != null) return outFormat.format(parsed)
+        }
+        return raw.take(32)
+    }
+
+    private fun buildFullClipboardText(main: TweetMeta, parent: TweetMeta?): String = buildString {
+        if (parent != null) {
+            appendLine("${parent.authorName} (@${parent.authorHandle}):")
+            appendLine(parent.text)
+            appendLine("———")
+        }
+        appendLine("${main.authorName} (@${main.authorHandle}):")
+        append(main.text)
+        if (main.quote != null) {
+            appendLine()
+            appendLine()
+            appendLine("Цитата ${main.quote.authorName} (@${main.quote.authorHandle}):")
+            append(main.quote.text)
+        }
+    }
+
+    private fun buildSummaryLabel(hasCard: Boolean, mediaFiles: List<File>): String {
+        return when {
+            hasCard && mediaFiles.isEmpty() -> "Карточка поста X готова"
+            hasCard && mediaFiles.any { it.extension.equals("gif", true) } -> "Карточка и GIF готовы"
+            hasCard && mediaFiles.any { it.extension.equals("mp4", true) } -> "Карточка и видео готовы"
+            hasCard -> "Карточка и фото готовы"
+            mediaFiles.any { it.extension.equals("gif", true) } -> "GIF из X готова"
+            mediaFiles.any { it.extension.equals("mp4", true) } -> "Видео из X готово"
+            else -> "Медиа X готово"
+        }
+    }
+
+    private fun mimeTypeForFile(file: File): String = when (file.extension.lowercase()) {
+        "mp4" -> "video/mp4"
+        "gif" -> "image/gif"
+        "png" -> "image/png"
+        "jpg", "jpeg" -> "image/jpeg"
+        "webp" -> "image/webp"
+        else -> "*/*"
+    }
+
+    private fun JSONObject.optCleanString(key: String): String? {
+        if (isNull(key)) return null
+        return optString(key).takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+    }
+
+    private enum class TweetMediaType { PHOTO, VIDEO, GIF }
+
+    private data class TweetMediaItem(
+        val type: TweetMediaType,
+        val url: String,
+        val thumbnailUrl: String?
+    )
+
+    private data class TweetMeta(
+        val id: String,
+        val authorName: String,
+        val authorHandle: String,
+        val avatarUrl: String?,
+        val text: String,
+        val dateLabel: String?,
+        val replyingToHandle: String?,
+        val replyingToStatusId: String?,
+        val quote: TweetMeta?,
+        val media: List<TweetMediaItem>
+    )
+
+    private data class FfmpegBinary(
+        val executable: File,
+        val ldLibraryPath: String
+    )
+
+    companion object {
+        private const val HTTP_USER_AGENT = "Share2TG/1.0 (Android)"
+        private const val MAX_MEDIA_ITEMS = 4
+        private const val MAX_GIF_BYTES = 25L * 1024L * 1024L
+        private val TRAILING_TCO_REGEX = Regex("""(\s*https?://t\.co/[A-Za-z0-9]+)+$""")
+    }
+}
