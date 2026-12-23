@@ -12,6 +12,7 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.local.mediasharer.databinding.ActivityMainBinding
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -25,30 +26,57 @@ import java.util.Locale
 
 /**
  * Минималистичный главный экран приложения: ручной запуск обработки ссылки,
- * понятные базовые настройки, обновление движка, контроль кэша и свёрнутый блок прокси.
+ * понятные базовые настройки, обновление движка, контроль кэша, свёрнутый блок прокси
+ * и ненавязчивый блок обновлений приложения через GitHub Releases.
  */
 class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val appUpdater = AppUpdater()
 
     private var stateCollectorJob: Job? = null
+    private var updateCheckJob: Job? = null
+    private var updateDownloadJob: Job? = null
     private var handledTerminalTaskId: Long = -1L
     private var proxyExpanded: Boolean = false
+    private var availableRelease: ReleaseInfo? = null
+    private var pendingInstallAfterPermission: Boolean = false
 
     // Запрос разрешения на показ уведомления прогресса (Android 13+); сервис работает и при отказе
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { /* Результат не блокирует работу приложения */ }
 
+    // Возврат из системных настроек после выдачи права «Установка неизвестных приложений»
+    private val installPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        if (!pendingInstallAfterPermission) return@registerForActivityResult
+        pendingInstallAfterPermission = false
+        val release = availableRelease ?: return@registerForActivityResult
+        if (AppUpdater.canRequestPackageInstalls(this)) {
+            startUpdateDownload(release)
+        } else {
+            binding.tvUpdateStatus.text = "Разрешение на установку обновлений не выдано."
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        requestMaxRefreshRate()
 
         bindInitialPreferences()
+        bindInitialUpdateCard()
         setupListeners()
         requestNotificationPermissionIfNeeded()
+
+        // Тихая автопроверка обновлений выполняется не чаще раза в 24 часа и только при открытии главного экрана
+        if (savedInstanceState == null && App.instance.prefs.isScheduledAppUpdateCheckDue()) {
+            checkForAppUpdates(userInitiated = false)
+        }
     }
 
     override fun onStart() {
@@ -69,6 +97,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        appUpdater.cancelDownload()
+        updateCheckJob?.cancel()
+        updateDownloadJob?.cancel()
         uiScope.cancel()
         super.onDestroy()
     }
@@ -102,6 +133,20 @@ class MainActivity : AppCompatActivity() {
         // Если прокси уже настроен пользователем, сразу раскрываем блок для наглядности
         if (prefs.proxyUrl.isNotEmpty()) {
             setProxySectionExpanded(true)
+        }
+    }
+
+    /**
+     * Отображает текущую версию и кэшированный список её изменений сразу при открытии экрана.
+     */
+    private fun bindInitialUpdateCard() {
+        binding.tvAppVersion.text = "v${BuildConfig.VERSION_NAME}"
+        val cachedNotes = App.instance.prefs.getCachedReleaseNotes(BuildConfig.VERSION_CODE)
+        if (!cachedNotes.isNullOrBlank()) {
+            showReleaseNotesBlock(
+                title = "Что добавлено в версии v${BuildConfig.VERSION_NAME}:",
+                notes = cachedNotes
+            )
         }
     }
 
@@ -160,6 +205,18 @@ class MainActivity : AppCompatActivity() {
         binding.headerProxy.setOnClickListener { setProxySectionExpanded(!proxyExpanded) }
         binding.btnSaveProxy.setOnClickListener { saveProxySetting() }
         binding.btnTestProxy.setOnClickListener { testProxyConnectivity() }
+
+        // Блок обновлений приложения
+        binding.btnCheckUpdate.setOnClickListener { checkForAppUpdates(userInitiated = true) }
+        binding.btnInstallUpdate.setOnClickListener {
+            availableRelease?.let { startUpdateFlow(it) }
+        }
+        binding.btnCancelAppUpdate.setOnClickListener {
+            appUpdater.cancelDownload()
+            updateDownloadJob?.cancel()
+            hideUpdateDownloadUi()
+            binding.tvUpdateStatus.text = "Загрузка обновления отменена."
+        }
     }
 
     private fun pasteFromClipboard() {
@@ -259,7 +316,7 @@ class MainActivity : AppCompatActivity() {
             indicator.visibility = View.VISIBLE
         } else {
             indicator.visibility = View.VISIBLE
-            indicator.setProgressCompat(progressPercent.coerceIn(0, 100), true)
+            indicator.setProgressCompat(progressPercent.coerceIn(0, 100), false)
         }
     }
 
@@ -378,6 +435,181 @@ class MainActivity : AppCompatActivity() {
 
             binding.btnTestProxy.isEnabled = true
             binding.tvProxyStatus.text = outcomeText
+        }
+    }
+
+    /**
+     * Проверяет наличие обновлений Share2TG в GitHub Releases и обновляет блок «Обновления приложения».
+     * При фоновой проверке диалог показывается строго один раз на каждую новую версию.
+     */
+    private fun checkForAppUpdates(userInitiated: Boolean) {
+        if (updateCheckJob?.isActive == true || updateDownloadJob?.isActive == true) return
+
+        if (userInitiated) {
+            binding.btnCheckUpdate.isEnabled = false
+            binding.tvUpdateStatus.text = "Проверка обновлений на GitHub..."
+        }
+
+        updateCheckJob = uiScope.launch {
+            val result = appUpdater.checkForUpdate(App.instance)
+            if (isFinishing || isDestroyed) return@launch
+
+            binding.btnCheckUpdate.isEnabled = true
+
+            when (result) {
+                is UpdateCheckResult.UpdateAvailable -> {
+                    val rel = result.release
+                    availableRelease = rel
+                    val sizeMb = if (rel.apkSizeBytes > 0L) {
+                        String.format(Locale.US, " (~%.0f МБ)", rel.apkSizeBytes / (1024.0 * 1024.0))
+                    } else {
+                        ""
+                    }
+                    binding.tvUpdateStatus.text = "Доступна новая версия v${rel.versionName}$sizeMb."
+                    showReleaseNotesBlock("Что нового в v${rel.versionName}:", rel.releaseNotes)
+                    binding.btnInstallUpdate.visibility = View.VISIBLE
+
+                    // Однократное ненавязчивое уведомление: фиксируем версию до показа, чтобы больше не беспокоить
+                    if (!userInitiated && rel.versionCode > App.instance.prefs.notifiedVersionCode) {
+                        App.instance.prefs.notifiedVersionCode = rel.versionCode
+                        showOneTimeUpdateDialog(rel)
+                    }
+                }
+                is UpdateCheckResult.UpToDate -> {
+                    availableRelease = null
+                    binding.btnInstallUpdate.visibility = View.GONE
+                    binding.tvUpdateStatus.text = "Установлена актуальная версия (v${result.currentVersionName})."
+                    if (!result.releaseNotes.isNullOrBlank()) {
+                        showReleaseNotesBlock(
+                            "Что добавлено в версии v${result.currentVersionName}:",
+                            result.releaseNotes
+                        )
+                    }
+                }
+                is UpdateCheckResult.NoReleasesYet -> {
+                    availableRelease = null
+                    binding.btnInstallUpdate.visibility = View.GONE
+                    if (userInitiated) {
+                        binding.tvUpdateStatus.text =
+                            "Опубликованных релизов на GitHub пока нет (установлена v${result.currentVersionName})."
+                    }
+                }
+                is UpdateCheckResult.Error -> {
+                    if (userInitiated) {
+                        binding.tvUpdateStatus.text = result.message
+                    }
+                }
+            }
+        }
+    }
+
+    private fun showReleaseNotesBlock(title: String, notes: String) {
+        binding.tvUpdateNotesTitle.text = title
+        binding.tvUpdateNotes.text = notes
+        binding.updateNotesContainer.visibility = View.VISIBLE
+    }
+
+    /**
+     * Однократный диалог предложения обновления; при отказе или закрытии повторно не отображается.
+     */
+    private fun showOneTimeUpdateDialog(release: ReleaseInfo) {
+        if (isFinishing || isDestroyed) return
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Доступно обновление v${release.versionName}")
+            .setMessage(release.releaseNotes)
+            .setPositiveButton("Обновить") { _, _ ->
+                startUpdateFlow(release)
+            }
+            .setNegativeButton("Не сейчас", null)
+            .show()
+    }
+
+    /**
+     * Проверяет разрешение на установку APK из Share2TG и запускает скачивание релиза.
+     */
+    private fun startUpdateFlow(release: ReleaseInfo) {
+        if (updateDownloadJob?.isActive == true) return
+
+        if (!AppUpdater.canRequestPackageInstalls(this)) {
+            MaterialAlertDialogBuilder(this)
+                .setTitle("Разрешение на установку")
+                .setMessage(
+                    "Чтобы установить обновление напрямую из приложения, разрешите Share2TG " +
+                        "установку приложений из этого источника в настройках Android."
+                )
+                .setPositiveButton("Открыть настройки") { _, _ ->
+                    pendingInstallAfterPermission = true
+                    installPermissionLauncher.launch(AppUpdater.buildInstallPermissionIntent(this))
+                }
+                .setNegativeButton("Отмена", null)
+                .show()
+            return
+        }
+
+        startUpdateDownload(release)
+    }
+
+    private fun startUpdateDownload(release: ReleaseInfo) {
+        if (updateDownloadJob?.isActive == true) return
+
+        binding.btnCheckUpdate.isEnabled = false
+        binding.btnInstallUpdate.isEnabled = false
+        binding.updateProgressContainer.visibility = View.VISIBLE
+        binding.tvUpdateDownloadStage.text = "Загрузка v${release.versionName}..."
+        updateAppDownloadIndicator(null)
+
+        updateDownloadJob = uiScope.launch {
+            val downloadResult = appUpdater.downloadUpdate(App.instance, release) { pct ->
+                uiScope.launch {
+                    if (isFinishing || isDestroyed) return@launch
+                    binding.tvUpdateDownloadStage.text = if (pct != null) {
+                        "Загрузка v${release.versionName}: $pct%"
+                    } else {
+                        "Подготовка загрузки v${release.versionName}..."
+                    }
+                    updateAppDownloadIndicator(pct)
+                }
+            }
+
+            if (isFinishing || isDestroyed) return@launch
+            hideUpdateDownloadUi()
+
+            when (downloadResult) {
+                is ApkDownloadResult.Success -> {
+                    binding.tvUpdateStatus.text = "Файл обновления готов. Запуск установщика..."
+                    val launchRes = AppUpdater.launchApkInstaller(this@MainActivity, downloadResult.apkFile)
+                    launchRes.onFailure { err ->
+                        binding.tvUpdateStatus.text =
+                            "Не удалось открыть установщик: ${err.localizedMessage ?: "неизвестная ошибка"}"
+                    }
+                }
+                is ApkDownloadResult.Failure -> {
+                    binding.tvUpdateStatus.text = downloadResult.message
+                }
+                ApkDownloadResult.Cancelled -> {
+                    binding.tvUpdateStatus.text = "Загрузка обновления отменена."
+                }
+            }
+        }
+    }
+
+    private fun hideUpdateDownloadUi() {
+        binding.updateProgressContainer.visibility = View.GONE
+        binding.btnCheckUpdate.isEnabled = true
+        binding.btnInstallUpdate.isEnabled = true
+    }
+
+    private fun updateAppDownloadIndicator(progressPercent: Int?) {
+        val indicator = binding.updateProgressIndicator
+        if (progressPercent == null) {
+            if (!indicator.isIndeterminate) {
+                indicator.visibility = View.INVISIBLE
+                indicator.isIndeterminate = true
+            }
+            indicator.visibility = View.VISIBLE
+        } else {
+            indicator.visibility = View.VISIBLE
+            indicator.setProgressCompat(progressPercent.coerceIn(0, 100), false)
         }
     }
 

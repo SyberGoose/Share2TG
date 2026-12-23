@@ -1,7 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Открывает для FileProvider исключительно изолированную подпапку временного кэша -->
 <paths>
+    <!-- Изолированный кэш временных видео, фото и PNG-карточек -->
     <cache-path
         name="media_tmp"
         path="media_tmp/" />
+    <!-- Временный кэш скачиваемых APK-обновлений (очищается при запуске) -->
+    <cache-path
+        name="updates"
+        path="updates/" />
 </paths>

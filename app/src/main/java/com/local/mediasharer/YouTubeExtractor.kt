@@ -156,6 +156,7 @@ class YouTubeExtractor(private val app: App) : ContentExtractor<ParsedLink.YouTu
         canonicalUrl: String,
         jobDir: File,
         maxSizeMb: Int
+        addOption("--concurrent-fragments", "4")
     ): YoutubeDLRequest {
         val maxHeight = app.prefs.videoQuality.maxHeight
         val outputTemplate = File(jobDir, "video.%(ext)s").absolutePath

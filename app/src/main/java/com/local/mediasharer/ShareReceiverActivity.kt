@@ -30,6 +30,7 @@ class ShareReceiverActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         binding = ActivityShareReceiverBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        requestMaxRefreshRate()
 
         setupListeners()
 
@@ -214,7 +215,7 @@ class ShareReceiverActivity : AppCompatActivity() {
             indicator.visibility = View.VISIBLE
         } else {
             indicator.visibility = View.VISIBLE
-            indicator.setProgressCompat(progressPercent.coerceIn(0, 100), true)
+            indicator.setProgressCompat(progressPercent.coerceIn(0, 100), false)
         }
     }
 

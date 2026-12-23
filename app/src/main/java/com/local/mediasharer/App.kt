@@ -1,9 +1,11 @@
 package com.local.mediasharer
 
+import android.app.Activity
 import android.app.Application
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.Build
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import kotlinx.coroutines.CoroutineScope
@@ -18,7 +20,7 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Точка входа приложения: потокобезопасная фоновая инициализация движков yt-dlp/ffmpeg,
- * первичная очистка временного кэша и фабрика HTTP-клиента с учётом настроек прокси.
+ * первичная очистка временного кэша (медиа и прошлых APK-обновлений) и фабрика HTTP-клиента.
  */
 class App : Application() {
 
@@ -40,9 +42,10 @@ class App : Application() {
         prefs = PrefsStore(this)
         cacheJanitor = CacheJanitor(this)
 
-        // Запускаем очистку следов прерванных загрузок и распаковку движков в фоне без блокировки UI
+        // Запускаем очистку следов прерванных загрузок, старых APK-обновлений и распаковку движков в фоне
         appScope.launch {
             cacheJanitor.cleanupStale()
+            AppUpdater.cleanupUpdateCache(this@App)
             ensureEnginesInitialized()
         }
     }
@@ -96,5 +99,34 @@ class App : Application() {
     companion object {
         lateinit var instance: App
             private set
+    }
+}
+
+/**
+ * Запрашивает максимальную доступную частоту обновления экрана в текущем физическом разрешении,
+ * чтобы оболочки с динамической герцовкой (Realme UI / One UI) не занижали плавность прокрутки.
+ */
+fun Activity.requestMaxRefreshRate() {
+    runCatching {
+        val activeDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay
+        } ?: return
+
+        val currentMode = activeDisplay.mode
+        val bestMode = activeDisplay.supportedModes
+            .filter {
+                it.physicalWidth == currentMode.physicalWidth &&
+                    it.physicalHeight == currentMode.physicalHeight
+            }
+            .maxByOrNull { it.refreshRate } ?: return
+
+        if (bestMode.modeId != currentMode.modeId) {
+            val params = window.attributes
+            params.preferredDisplayModeId = bestMode.modeId
+            window.attributes = params
+        }
     }
 }

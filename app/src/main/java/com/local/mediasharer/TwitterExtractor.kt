@@ -7,6 +7,9 @@ import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.OkHttpClient
@@ -17,8 +20,10 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.text.SimpleDateFormat
+import java.util.Collections
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -30,7 +35,8 @@ import java.util.concurrent.atomic.AtomicReference
 class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitter> {
 
     private val cancelled = AtomicBoolean(false)
-    private val activeCall = AtomicReference<Call?>(null)
+    // Потокобезопасный список для немедленной отмены всех параллельных сетевых запросов
+    private val activeCalls = CopyOnWriteArrayList<Call>()
     private val activeProcess = AtomicReference<Process?>(null)
     private val activeYtdlpId = AtomicReference<String?>(null)
 
@@ -82,7 +88,21 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
         val downloadedMediaFiles = mutableListOf<File>()
         var allMediaAreImages = true
 
-        if (mainTweet.media.isNotEmpty()) {
+        // Несколько фотографий загружаются параллельно с сохранением исходного порядка
+        val isMultiPhotoOnly = mainTweet.media.size > 1 && mainTweet.media.all { it.type == TweetMediaType.PHOTO }
+        if (isMultiPhotoOnly) {
+            onProgress(ExtractionProgress("Загрузка фото (${mainTweet.media.size} шт.)..."))
+            val parallelPhotos = coroutineScope {
+                mainTweet.media.mapIndexed { idx, item ->
+                    async(Dispatchers.IO) {
+                        if (cancelled.get()) return@async null
+                        val file = File(jobDir, "photo_${idx + 1}.jpg")
+                        if (downloadBinary(client, item.url, file, maxBytes = 25L * 1024 * 1024)) file else null
+                    }
+                }.awaitAll().filterNotNull()
+            }
+            downloadedMediaFiles += parallelPhotos
+        } else if (mainTweet.media.isNotEmpty()) {
             val totalMedia = mainTweet.media.size
             for ((idx, item) in mainTweet.media.withIndex()) {
                 if (cancelled.get()) return@withContext ExtractionResult.Cancelled
@@ -204,7 +224,8 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
 
     override fun cancelActive() {
         cancelled.set(true)
-        activeCall.getAndSet(null)?.cancel()
+        activeCalls.forEach { call -> runCatching { call.cancel() } }
+        activeCalls.clear()
         activeProcess.getAndSet(null)?.destroyForcibly()
         val pid = activeYtdlpId.getAndSet(null)
         if (pid != null) {
@@ -384,31 +405,51 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
     }
 
     /**
-     * Загружает вспомогательные битмапы (аватары и превью цитаты), рендерит PNG и освобождает ресурсы.
+     * Параллельно загружает вспомогательные битмапы (аватары и превью цитаты), рендерит PNG
+     * и гарантированно освобождает память даже при прерывании задачи.
      */
-    private fun renderCardSafely(
+    private suspend fun renderCardSafely(
         client: OkHttpClient,
         mainTweet: TweetMeta,
         parentTweet: TweetMeta?,
         jobDir: File
-    ): CardRenderResult {
-        val allocatedBitmaps = mutableListOf<Bitmap>()
+    ): CardRenderResult = coroutineScope {
+        val allocatedBitmaps = Collections.synchronizedList(mutableListOf<Bitmap>())
+
         fun loadTracked(url: String?, maxDim: Int): Bitmap? {
             if (url.isNullOrBlank() || cancelled.get()) return null
             val bmp = downloadBitmap(client, url, maxDim) ?: return null
-            allocatedBitmaps += bmp
+            allocatedBitmaps.add(bmp)
             return bmp
         }
 
-        return try {
-            val mainAvatar = loadTracked(mainTweet.avatarUrl, maxDim = 256)
+        try {
+            val mainAvatarDeferred = async(Dispatchers.IO) { loadTracked(mainTweet.avatarUrl, 256) }
+            val parentAvatarDeferred = async(Dispatchers.IO) { loadTracked(parentTweet?.avatarUrl, 200) }
+            val quoteAvatarDeferred = async(Dispatchers.IO) { loadTracked(mainTweet.quote?.avatarUrl, 160) }
+
+            val quoteFirstMedia = mainTweet.quote?.media?.firstOrNull()
+            val quoteThumbUrl = if (quoteFirstMedia != null &&
+                (quoteFirstMedia.type == TweetMediaType.PHOTO || quoteFirstMedia.thumbnailUrl != null)
+            ) {
+                quoteFirstMedia.thumbnailUrl ?: quoteFirstMedia.url
+            } else {
+                null
+            }
+            val quoteThumbDeferred = async(Dispatchers.IO) { loadTracked(quoteThumbUrl, 1000) }
+
+            val mainAvatar = mainAvatarDeferred.await()
+            val parentAvatar = parentAvatarDeferred.await()
+            val quoteAvatar = quoteAvatarDeferred.await()
+            val quoteThumb = quoteThumbDeferred.await()
+
             val parentModel = parentTweet?.let { p ->
                 TweetRenderModel(
                     authorName = p.authorName,
                     authorHandle = p.authorHandle,
                     text = p.text,
                     dateLabel = p.dateLabel,
-                    avatarBitmap = loadTracked(p.avatarUrl, maxDim = 200)
+                    avatarBitmap = parentAvatar
                 )
             }
             val quoteModel = mainTweet.quote?.let { q ->
@@ -417,16 +458,8 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
                     authorHandle = q.authorHandle,
                     text = q.text,
                     dateLabel = q.dateLabel,
-                    avatarBitmap = loadTracked(q.avatarUrl, maxDim = 160)
+                    avatarBitmap = quoteAvatar
                 )
-            }
-            val quoteThumbUrl = mainTweet.quote?.media?.firstOrNull()?.let { it.thumbnailUrl ?: it.url }
-            val quoteThumb = if (mainTweet.quote?.media?.firstOrNull()?.type == TweetMediaType.PHOTO ||
-                mainTweet.quote?.media?.firstOrNull()?.thumbnailUrl != null
-            ) {
-                loadTracked(quoteThumbUrl, maxDim = 1000)
-            } else {
-                null
             }
 
             val mediaBadge = when {
@@ -452,8 +485,10 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
 
             TweetCardRenderer.renderToFile(renderModel, File(jobDir, "tweet_card.png"))
         } finally {
-            allocatedBitmaps.forEach { bmp ->
-                if (!bmp.isRecycled) bmp.recycle()
+            synchronized(allocatedBitmaps) {
+                allocatedBitmaps.forEach { bmp ->
+                    if (!bmp.isRecycled) bmp.recycle()
+                }
             }
         }
     }
@@ -470,7 +505,7 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
             .build()
 
         val call = client.newCall(request)
-        activeCall.set(call)
+        activeCalls.add(call)
         return try {
             call.execute().use { response ->
                 if (!response.isSuccessful) return null
@@ -479,7 +514,7 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
         } catch (_: IOException) {
             null
         } finally {
-            activeCall.compareAndSet(call, null)
+            activeCalls.remove(call)
         }
     }
 
@@ -500,7 +535,7 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
             .build()
 
         val call = client.newCall(request)
-        activeCall.set(call)
+        activeCalls.add(call)
         return try {
             call.execute().use { response ->
                 if (!response.isSuccessful) return false
@@ -538,7 +573,7 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
             targetFile.delete()
             false
         } finally {
-            activeCall.compareAndSet(call, null)
+            activeCalls.remove(call)
         }
     }
 
@@ -551,7 +586,7 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
             .header("User-Agent", HTTP_USER_AGENT)
             .build()
         val call = client.newCall(request)
-        activeCall.set(call)
+        activeCalls.add(call)
         return try {
             call.execute().use { response ->
                 if (!response.isSuccessful) return null
@@ -572,7 +607,7 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
         } catch (_: Exception) {
             null
         } finally {
-            activeCall.compareAndSet(call, null)
+            activeCalls.remove(call)
         }
     }
 
@@ -692,10 +727,9 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
             }
             drainThread.join(1000)
 
-            val ok = process.exitValue() == 0 &&
+            process.exitValue() == 0 &&
                 outputGif.exists() &&
                 outputGif.length() in 1L..MAX_GIF_BYTES
-            ok
         } catch (_: Exception) {
             false
         } finally {
