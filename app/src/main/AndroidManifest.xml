@@ -36,12 +36,14 @@
             </intent-filter>
         </activity>
 
-        <!-- Прозрачная Activity-шторка, принимающая ссылки из системного меню «Поделиться» -->
+        <!-- Прозрачная Activity-шторка: отключено изменение размера (защита от плавающего окна Realme UI) -->
         <activity
             android:name=".ShareReceiverActivity"
             android:excludeFromRecents="true"
             android:exported="true"
-            android:launchMode="singleTask"
+            android:launchMode="singleTop"
+            android:resizeableActivity="false"
+            android:taskAffinity=""
             android:theme="@style/Theme.Share2TG.Transparent">
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />

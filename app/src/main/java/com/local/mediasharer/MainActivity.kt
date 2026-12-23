@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
@@ -25,8 +26,8 @@ import okhttp3.Request
 import java.util.Locale
 
 /**
- * Минималистичный главный экран приложения: ручной запуск обработки ссылки,
- * понятные базовые настройки, обновление движка, контроль кэша, свёрнутый блок прокси
+ * Главный экран приложения: ручной запуск обработки ссылки, базовые настройки,
+ * обновление движка, контроль кэша, свёрнутый блок прокси + cookies YouTube
  * и ненавязчивый блок обновлений приложения через GitHub Releases.
  */
 class MainActivity : AppCompatActivity() {
@@ -59,6 +60,15 @@ class MainActivity : AppCompatActivity() {
             startUpdateDownload(release)
         } else {
             binding.tvUpdateStatus.text = "Разрешение на установку обновлений не выдано."
+        }
+    }
+
+    // Системный выбор файла cookies.txt без запроса разрешений на хранилище
+    private val cookiesPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            importCookiesFile(uri)
         }
     }
 
@@ -104,9 +114,6 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    /**
-     * Заполняет все элементы настроек текущими значениями из PrefsStore до навешивания слушателей.
-     */
     private fun bindInitialPreferences() {
         val prefs = App.instance.prefs
 
@@ -127,18 +134,15 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.switchTwitterGif.isChecked = prefs.convertTwitterGif
+        binding.switchTranslateTwitter.isChecked = prefs.translateTwitterToRu
         binding.switchAutoUpdate.isChecked = prefs.autoUpdateEngine
         binding.etProxy.setText(prefs.proxyUrl)
 
-        // Если прокси уже настроен пользователем, сразу раскрываем блок для наглядности
         if (prefs.proxyUrl.isNotEmpty()) {
             setProxySectionExpanded(true)
         }
     }
 
-    /**
-     * Отображает текущую версию и кэшированный список её изменений сразу при открытии экрана.
-     */
     private fun bindInitialUpdateCard() {
         binding.tvAppVersion.text = "v${BuildConfig.VERSION_NAME}"
         val cachedNotes = App.instance.prefs.getCachedReleaseNotes(BuildConfig.VERSION_CODE)
@@ -153,7 +157,6 @@ class MainActivity : AppCompatActivity() {
     private fun setupListeners() {
         val prefs = App.instance.prefs
 
-        // Блок ручной загрузки
         binding.btnPaste.setOnClickListener { pasteFromClipboard() }
         binding.btnDownload.setOnClickListener { startManualDownload() }
         binding.btnCancelDownload.setOnClickListener {
@@ -162,7 +165,6 @@ class MainActivity : AppCompatActivity() {
             hideProgressUi()
         }
 
-        // Основные настройки
         binding.toggleQuality.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
             prefs.videoQuality = when (checkedId) {
@@ -193,20 +195,27 @@ class MainActivity : AppCompatActivity() {
             prefs.convertTwitterGif = isChecked
         }
 
+        binding.switchTranslateTwitter.setOnCheckedChangeListener { _, isChecked ->
+            prefs.translateTwitterToRu = isChecked
+        }
+
         binding.switchAutoUpdate.setOnCheckedChangeListener { _, isChecked ->
             prefs.autoUpdateEngine = isChecked
         }
 
-        // Обслуживание движка и очистка кэша
         binding.btnUpdateEngine.setOnClickListener { triggerEngineUpdate() }
         binding.btnClearCache.setOnClickListener { triggerCacheClear() }
 
-        // Свёрнутый блок прокси
         binding.headerProxy.setOnClickListener { setProxySectionExpanded(!proxyExpanded) }
         binding.btnSaveProxy.setOnClickListener { saveProxySetting() }
         binding.btnTestProxy.setOnClickListener { testProxyConnectivity() }
 
-        // Блок обновлений приложения
+        // Управление cookies YouTube
+        binding.btnImportCookies.setOnClickListener {
+            cookiesPickerLauncher.launch(arrayOf("*/*"))
+        }
+        binding.btnClearCookies.setOnClickListener { clearCookiesFile() }
+
         binding.btnCheckUpdate.setOnClickListener { checkForAppUpdates(userInitiated = true) }
         binding.btnInstallUpdate.setOnClickListener {
             availableRelease?.let { startUpdateFlow(it) }
@@ -259,6 +268,8 @@ class MainActivity : AppCompatActivity() {
                 binding.tvMainError.visibility = View.GONE
                 binding.progressContainer.visibility = View.VISIBLE
                 binding.btnDownload.isEnabled = false
+                // Блокируем ручную очистку кэша, пока идёт активная загрузка
+                binding.btnClearCache.isEnabled = false
                 binding.tvProgressStage.text = "${state.sourceLabel}: ${state.stageText}"
                 updateProgressIndicator(state.progressPercent)
             }
@@ -304,6 +315,7 @@ class MainActivity : AppCompatActivity() {
     private fun hideProgressUi() {
         binding.progressContainer.visibility = View.GONE
         binding.btnDownload.isEnabled = true
+        binding.btnClearCache.isEnabled = true
     }
 
     private fun updateProgressIndicator(progressPercent: Int?) {
@@ -340,7 +352,7 @@ class MainActivity : AppCompatActivity() {
             withContext(Dispatchers.IO) {
                 App.instance.cacheJanitor.clearAll()
             }
-            binding.btnClearCache.isEnabled = true
+            binding.btnClearCache.isEnabled = DownloadStateBus.state.value !is TaskUiState.Running
             refreshCacheStatusText(prefix = "Кэш очищен. ")
         }
     }
@@ -348,6 +360,40 @@ class MainActivity : AppCompatActivity() {
     private fun refreshRuntimeIndicators() {
         updateTelegramHint()
         refreshCacheStatusText()
+        refreshCookiesStatusUi()
+    }
+
+    private fun refreshCookiesStatusUi(customMessage: String? = null) {
+        val hasCookies = CookiesManager.hasCookies(this)
+        binding.tvCookiesStatus.text = customMessage ?: CookiesManager.getStatusText(this)
+        binding.btnClearCookies.visibility = if (hasCookies) View.VISIBLE else View.GONE
+    }
+
+    private fun importCookiesFile(uri: Uri) {
+        binding.btnImportCookies.isEnabled = false
+        binding.tvCookiesStatus.text = "Проверка файла cookies..."
+
+        uiScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                CookiesManager.importFromUri(applicationContext, uri)
+            }
+            binding.btnImportCookies.isEnabled = true
+            result.fold(
+                onSuccess = { msg -> refreshCookiesStatusUi(msg) },
+                onFailure = { err ->
+                    refreshCookiesStatusUi(err.localizedMessage ?: "Не удалось импортировать файл cookies.")
+                }
+            )
+        }
+    }
+
+    private fun clearCookiesFile() {
+        uiScope.launch {
+            withContext(Dispatchers.IO) {
+                CookiesManager.clear(applicationContext)
+            }
+            refreshCookiesStatusUi("Cookies YouTube удалены.")
+        }
     }
 
     private fun updateTelegramHint() {
@@ -393,9 +439,6 @@ class MainActivity : AppCompatActivity() {
         binding.tvProxyStatus.visibility = View.VISIBLE
     }
 
-    /**
-     * Проверяет доступность YouTube через введённый прокси (или системный VPN, если поле пустое).
-     */
     private fun testProxyConnectivity() {
         val raw = binding.etProxy.text?.toString()?.trim().orEmpty()
         if (!PrefsStore.isProxyInputValid(raw)) {
@@ -438,10 +481,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * Проверяет наличие обновлений Share2TG в GitHub Releases и обновляет блок «Обновления приложения».
-     * При фоновой проверке диалог показывается строго один раз на каждую новую версию.
-     */
     private fun checkForAppUpdates(userInitiated: Boolean) {
         if (updateCheckJob?.isActive == true || updateDownloadJob?.isActive == true) return
 
@@ -469,7 +508,6 @@ class MainActivity : AppCompatActivity() {
                     showReleaseNotesBlock("Что нового в v${rel.versionName}:", rel.releaseNotes)
                     binding.btnInstallUpdate.visibility = View.VISIBLE
 
-                    // Однократное ненавязчивое уведомление: фиксируем версию до показа, чтобы больше не беспокоить
                     if (!userInitiated && rel.versionCode > App.instance.prefs.notifiedVersionCode) {
                         App.instance.prefs.notifiedVersionCode = rel.versionCode
                         showOneTimeUpdateDialog(rel)
@@ -509,9 +547,6 @@ class MainActivity : AppCompatActivity() {
         binding.updateNotesContainer.visibility = View.VISIBLE
     }
 
-    /**
-     * Однократный диалог предложения обновления; при отказе или закрытии повторно не отображается.
-     */
     private fun showOneTimeUpdateDialog(release: ReleaseInfo) {
         if (isFinishing || isDestroyed) return
         MaterialAlertDialogBuilder(this)
@@ -524,9 +559,6 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    /**
-     * Проверяет разрешение на установку APK из Share2TG и запускает скачивание релиза.
-     */
     private fun startUpdateFlow(release: ReleaseInfo) {
         if (updateDownloadJob?.isActive == true) return
 

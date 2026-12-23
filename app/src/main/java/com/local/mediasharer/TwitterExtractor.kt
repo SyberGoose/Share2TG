@@ -12,6 +12,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.Call
+import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
@@ -30,7 +31,7 @@ import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Извлекает посты X (Twitter): видео, GIF (с конвертацией animated_gif -> .gif через ffmpeg),
- * изображения и PNG-карточки текста с контекстом родительского ответа и цитаты.
+ * изображения и PNG-карточки текста (с опциональным автопереводом на русский язык).
  */
 class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitter> {
 
@@ -60,22 +61,43 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
         }
 
         val client = app.buildHttpClient()
+        val mediaClient = client.newBuilder()
+            .readTimeout(30, TimeUnit.SECONDS)
+            .build()
+
         onProgress(ExtractionProgress("Загрузка данных поста X..."))
 
-        val mainTweet = fetchTweetMetadata(client, link.tweetId)
+        val rawMainTweet = fetchTweetMetadata(client, link.tweetId)
         if (cancelled.get()) return@withContext ExtractionResult.Cancelled
 
         // Если оба публичных JSON-шлюза недоступны, пробуем извлечь видео/GIF напрямую через yt-dlp
-        if (mainTweet == null) {
+        if (rawMainTweet == null) {
             onProgress(ExtractionProgress("Резервная загрузка медиа X..."))
             return@withContext fallbackToYtdlpOnly(link, jobDir, maxSizeMb, onProgress)
         }
 
         // Подгружаем 1 уровень родительского поста, если текущий твит является ответом (reply)
-        val parentTweet = mainTweet.replyingToStatusId?.let { parentId ->
+        val rawParentTweet = rawMainTweet.replyingToStatusId?.let { parentId ->
             if (cancelled.get()) return@withContext ExtractionResult.Cancelled
             onProgress(ExtractionProgress("Загрузка поста, на который дан ответ..."))
             fetchTweetMetadata(client, parentId)
+        }
+        if (cancelled.get()) return@withContext ExtractionResult.Cancelled
+
+        // Автоперевод текста, цитаты и родительского поста на русский (если включено в настройках)
+        val mainTweet: TweetMeta
+        val parentTweet: TweetMeta?
+        if (app.prefs.translateTwitterToRu) {
+            val needAnyTranslation = needsTranslationPass(rawMainTweet) ||
+                (rawParentTweet != null && needsTranslationPass(rawParentTweet))
+            if (needAnyTranslation) {
+                onProgress(ExtractionProgress("Перевод текста поста на русский..."))
+            }
+            mainTweet = applyRussianTranslation(client, rawMainTweet)
+            parentTweet = rawParentTweet?.let { applyRussianTranslation(client, it) }
+        } else {
+            mainTweet = rawMainTweet
+            parentTweet = rawParentTweet
         }
         if (cancelled.get()) return@withContext ExtractionResult.Cancelled
 
@@ -97,7 +119,7 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
                     async(Dispatchers.IO) {
                         if (cancelled.get()) return@async null
                         val file = File(jobDir, "photo_${idx + 1}.jpg")
-                        if (downloadBinary(client, item.url, file, maxBytes = 25L * 1024 * 1024)) file else null
+                        if (downloadBinary(mediaClient, item.url, file, maxBytes = 25L * 1024 * 1024)) file else null
                     }
                 }.awaitAll().filterNotNull()
             }
@@ -112,7 +134,7 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
                     TweetMediaType.PHOTO -> {
                         onProgress(ExtractionProgress("Загрузка фото$labelIndex..."))
                         val file = File(jobDir, "photo_${idx + 1}.jpg")
-                        if (downloadBinary(client, item.url, file, maxBytes = 25L * 1024 * 1024)) {
+                        if (downloadBinary(mediaClient, item.url, file, maxBytes = 25L * 1024 * 1024)) {
                             downloadedMediaFiles += file
                         }
                     }
@@ -121,14 +143,14 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
                         onProgress(ExtractionProgress("Загрузка видео X$labelIndex..."))
                         val file = File(jobDir, "video_${idx + 1}.mp4")
                         val maxBytes = maxSizeMb.toLong() * 1024L * 1024L
-                        val directOk = downloadBinary(client, item.url, file, maxBytes) { pct ->
-                            onProgress(ExtractionProgress("Загрузка видео X$labelIndex: $pct%", pct))
+                        val directOk = downloadBinary(mediaClient, item.url, file, maxBytes) { readBytes, totalBytes ->
+                            reportBinaryProgress("Загрузка видео X$labelIndex", readBytes, totalBytes, onProgress)
                         }
                         if (directOk) {
                             downloadedMediaFiles += file
                         } else if (!cancelled.get()) {
                             file.delete()
-                            // Точечный резерв через yt-dlp при обрыве прямой загрузки видео
+                            onProgress(ExtractionProgress("Резервная загрузка видео X$labelIndex..."))
                             val ytdlpFile = downloadViaYtdlp(link.canonicalUrl, jobDir, maxSizeMb, onProgress)
                             if (ytdlpFile != null) {
                                 downloadedMediaFiles += ytdlpFile
@@ -140,13 +162,14 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
                         onProgress(ExtractionProgress("Загрузка GIF$labelIndex..."))
                         val rawMp4 = File(jobDir, "gif_src_${idx + 1}.mp4")
                         val maxBytes = maxSizeMb.toLong() * 1024L * 1024L
-                        val directOk = downloadBinary(client, item.url, rawMp4, maxBytes) { pct ->
-                            onProgress(ExtractionProgress("Загрузка GIF$labelIndex: $pct%", pct))
+                        val directOk = downloadBinary(mediaClient, item.url, rawMp4, maxBytes) { readBytes, totalBytes ->
+                            reportBinaryProgress("Загрузка GIF$labelIndex", readBytes, totalBytes, onProgress)
                         }
                         val sourceMp4 = if (directOk) {
                             rawMp4
                         } else if (!cancelled.get()) {
                             rawMp4.delete()
+                            onProgress(ExtractionProgress("Резервная загрузка GIF$labelIndex..."))
                             downloadViaYtdlp(link.canonicalUrl, jobDir, maxSizeMb, onProgress)
                         } else {
                             null
@@ -233,8 +256,23 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
         }
     }
 
+    private fun reportBinaryProgress(
+        prefix: String,
+        readBytes: Long,
+        totalBytes: Long,
+        onProgress: (ExtractionProgress) -> Unit
+    ) {
+        if (totalBytes > 0L) {
+            val pct = ((readBytes * 100L) / totalBytes).toInt().coerceIn(0, 100)
+            onProgress(ExtractionProgress("$prefix: $pct%", pct))
+        } else {
+            val mb = String.format(Locale.US, "%.1f", readBytes / (1024.0 * 1024.0))
+            onProgress(ExtractionProgress("$prefix: $mb МБ", null))
+        }
+    }
+
     /**
-     * Каскад получения метаданных поста X: FixTweet API -> резервный vxTwitter API.
+     * Каскад получения метаданных поста X: FixTweet API (с запросом перевода /ru при включённой опции) -> vxTwitter API.
      */
     private fun fetchTweetMetadata(client: OkHttpClient, tweetId: String): TweetMeta? {
         val fromFx = fetchFromFxTwitter(client, tweetId)
@@ -244,7 +282,13 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
     }
 
     private fun fetchFromFxTwitter(client: OkHttpClient, tweetId: String): TweetMeta? {
-        val body = executeGetText(client, "https://api.fxtwitter.com/status/$tweetId") ?: return null
+        val body = if (app.prefs.translateTwitterToRu) {
+            executeGetText(client, "https://api.fxtwitter.com/status/$tweetId/ru")
+                ?: executeGetText(client, "https://api.fxtwitter.com/status/$tweetId")
+        } else {
+            executeGetText(client, "https://api.fxtwitter.com/status/$tweetId")
+        } ?: return null
+
         return runCatching {
             val root = JSONObject(body)
             val tweetObj = root.optJSONObject("tweet") ?: return null
@@ -261,13 +305,26 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
         val rawText = obj.optCleanString("text").orEmpty()
         val mediaItems = parseFxMedia(obj.optJSONObject("media"))
         val quoteMeta = obj.optJSONObject("quote")?.let { parseFxTweetObject(it) }
+        val hasAttachments = mediaItems.isNotEmpty() || quoteMeta != null
+
+        val translationObj = obj.optJSONObject("translation")
+        val translatedTargetLang = translationObj?.optCleanString("target_lang")?.lowercase(Locale.US)
+        val preTranslated = if (translatedTargetLang == null || translatedTargetLang.startsWith("ru")) {
+            translationObj?.optCleanString("text")
+                ?.let { cleanTweetText(it, hasMediaOrQuote = hasAttachments) }
+                ?.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
 
         return TweetMeta(
             id = obj.optCleanString("id").orEmpty(),
             authorName = authorName,
             authorHandle = authorHandle,
             avatarUrl = avatarUrl,
-            text = cleanTweetText(rawText, hasMediaOrQuote = mediaItems.isNotEmpty() || quoteMeta != null),
+            text = cleanTweetText(rawText, hasMediaOrQuote = hasAttachments),
+            lang = obj.optCleanString("lang")?.lowercase(Locale.US),
+            preTranslatedText = preTranslated,
             dateLabel = formatTwitterDate(obj.optCleanString("created_at")),
             replyingToHandle = obj.optCleanString("replying_to"),
             replyingToStatusId = obj.optCleanString("replying_to_status"),
@@ -290,7 +347,6 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
             return result.take(MAX_MEDIA_ITEMS)
         }
 
-        // Резервный разбор раздельных массивов photos и videos
         mediaObj.optJSONArray("photos")?.let { photos ->
             for (i in 0 until photos.length()) {
                 val item = photos.optJSONObject(i) ?: continue
@@ -350,7 +406,6 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
         if (mp4Candidates.isEmpty()) return null
 
         val sorted = mp4Candidates.sortedBy { it.first }
-        // Для 720p избегаем самого тяжёлого варианта, если доступно несколько уровней битрейта
         return if (targetHeight <= 720 && sorted.size >= 3) {
             sorted[sorted.size - 2].second
         } else {
@@ -396,12 +451,118 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
             authorHandle = obj.optCleanString("user_screen_name") ?: "x",
             avatarUrl = obj.optCleanString("user_profile_image_url"),
             text = cleanTweetText(rawText, hasMediaOrQuote = mediaItems.isNotEmpty() || quoteMeta != null),
+            lang = obj.optCleanString("lang")?.lowercase(Locale.US),
+            preTranslatedText = null,
             dateLabel = formatTwitterDate(obj.optCleanString("date")),
             replyingToHandle = obj.optCleanString("replyingTo"),
             replyingToStatusId = obj.optCleanString("replyingToID"),
             quote = quoteMeta,
             media = mediaItems.take(MAX_MEDIA_ITEMS)
         )
+    }
+
+    /**
+     * Проверяет, потребуется ли сетевой перевод для текста поста или его цитаты.
+     */
+    private fun needsTranslationPass(meta: TweetMeta): Boolean {
+        val mainNeeds = meta.preTranslatedText.isNullOrBlank() && needsRussianTranslation(meta.text, meta.lang)
+        val quoteNeeds = meta.quote != null && needsTranslationPass(meta.quote)
+        return mainNeeds || quoteNeeds
+    }
+
+    /**
+     * Подставляет перевод FixTweet либо выполняет резервный перевод через Google Translate (gtx) для нерусских текстов.
+     */
+    private fun applyRussianTranslation(client: OkHttpClient, meta: TweetMeta): TweetMeta {
+        if (cancelled.get()) return meta
+
+        val resolvedText = when {
+            !meta.preTranslatedText.isNullOrBlank() -> meta.preTranslatedText
+            needsRussianTranslation(meta.text, meta.lang) ->
+                translateViaGoogleGtx(client, meta.text) ?: meta.text
+            else -> meta.text
+        }
+
+        val resolvedQuote = meta.quote?.let { applyRussianTranslation(client, it) }
+        return meta.copy(text = resolvedText, quote = resolvedQuote)
+    }
+
+    /**
+     * Определяет, нуждается ли текст в переводе на русский (исключая URL, @упоминания и уже русские посты).
+     */
+    private fun needsRussianTranslation(text: String, lang: String?): Boolean {
+        if (text.isBlank()) return false
+        if (lang == "ru") return false
+
+        val stripped = text
+            .replace(URL_REGEX, " ")
+            .replace(MENTION_REGEX, " ")
+
+        var totalLetters = 0
+        var cyrillicLetters = 0
+        for (ch in stripped) {
+            if (Character.isLetter(ch)) {
+                totalLetters++
+                if (ch in '\u0400'..'\u04FF') {
+                    cyrillicLetters++
+                }
+            }
+        }
+        if (totalLetters < 2) return false
+        return (cyrillicLetters.toDouble() / totalLetters) < 0.35
+    }
+
+    /**
+     * Резервный перевод текста на русский через публичный endpoint translate.googleapis.com (без API-ключа).
+     * При ошибке или таймауте возвращает null, сохраняя оригинальный текст без сбоя загрузки.
+     */
+    private fun translateViaGoogleGtx(client: OkHttpClient, text: String): String? {
+        if (cancelled.get() || text.isBlank()) return null
+
+        val url = HttpUrl.Builder()
+            .scheme("https")
+            .host("translate.googleapis.com")
+            .addPathSegments("translate_a/single")
+            .addQueryParameter("client", "gtx")
+            .addQueryParameter("sl", "auto")
+            .addQueryParameter("tl", "ru")
+            .addQueryParameter("dt", "t")
+            .addQueryParameter("q", text.take(2500))
+            .build()
+
+        val translateClient = client.newBuilder()
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .build()
+
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", HTTP_USER_AGENT)
+            .build()
+
+        val call = translateClient.newCall(request)
+        activeCalls.add(call)
+        return try {
+            call.execute().use { response ->
+                if (!response.isSuccessful) return null
+                val body = response.body?.string() ?: return null
+                val root = JSONArray(body)
+                val sentences = root.optJSONArray(0) ?: return null
+                val sb = StringBuilder()
+                for (i in 0 until sentences.length()) {
+                    val seg = sentences.optJSONArray(i) ?: continue
+                    val part = seg.optString(0)
+                    if (part.isNotEmpty() && part != "null") {
+                        sb.append(part)
+                    }
+                }
+                sb.toString().trim().takeIf { it.isNotBlank() }
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            activeCalls.remove(call)
+        }
     }
 
     /**
@@ -493,9 +654,6 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
         }
     }
 
-    /**
-     * Выполняет GET-запрос и возвращает тело ответа как строку (с поддержкой немедленной отмены).
-     */
     private fun executeGetText(client: OkHttpClient, url: String): String? {
         if (cancelled.get()) return null
         val request = Request.Builder()
@@ -519,14 +677,14 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
     }
 
     /**
-     * Скачивает бинарный файл потоково с жёстким контролем лимита размера и прогресса.
+     * Скачивает бинарный файл потоково с контролем лимита и живым прогрессом (в % или МБ при отсутствии Content-Length).
      */
     private fun downloadBinary(
         client: OkHttpClient,
         url: String,
         targetFile: File,
         maxBytes: Long,
-        onPercent: ((Int) -> Unit)? = null
+        onProgressBytes: ((Long, Long) -> Unit)? = null
     ): Boolean {
         if (cancelled.get()) return false
         val request = Request.Builder()
@@ -545,6 +703,7 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
 
                 var totalRead = 0L
                 var lastPct = -1
+                var lastReportedBytes = 0L
                 val buffer = ByteArray(16 * 1024)
 
                 body.byteStream().use { input ->
@@ -557,11 +716,16 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
                             if (totalRead > maxBytes) return false
                             output.write(buffer, 0, read)
 
-                            if (onPercent != null && contentLength > 0L) {
-                                val pct = ((totalRead * 100L) / contentLength).toInt().coerceIn(0, 100)
-                                if (pct != lastPct) {
-                                    lastPct = pct
-                                    onPercent(pct)
+                            if (onProgressBytes != null) {
+                                if (contentLength > 0L) {
+                                    val pct = ((totalRead * 100L) / contentLength).toInt().coerceIn(0, 100)
+                                    if (pct != lastPct) {
+                                        lastPct = pct
+                                        onProgressBytes(totalRead, contentLength)
+                                    }
+                                } else if (totalRead - lastReportedBytes >= 256L * 1024L) {
+                                    lastReportedBytes = totalRead
+                                    onProgressBytes(totalRead, -1L)
                                 }
                             }
                         }
@@ -577,9 +741,6 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
         }
     }
 
-    /**
-     * Загружает и масштабирует изображение (аватар или миниатюру цитаты) с защитой от OOM.
-     */
     private fun downloadBitmap(client: OkHttpClient, url: String, maxDim: Int): Bitmap? {
         val request = Request.Builder()
             .url(url)
@@ -611,9 +772,6 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
         }
     }
 
-    /**
-     * Резервная ветка: если JSON-шлюзы недоступны, пробует извлечь видео/GIF поста напрямую через yt-dlp.
-     */
     private suspend fun fallbackToYtdlpOnly(
         link: ParsedLink.Twitter,
         jobDir: File,
@@ -683,10 +841,6 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
         }
     }
 
-    /**
-     * Конвертирует короткий MP4 (animated_gif из X) в настоящий GIF с адаптивной палитрой через ffmpeg,
-     * распакованный youtubedl-android. При сбое или превышении 25 МБ возвращает false для отката на MP4.
-     */
     private suspend fun convertMp4ToGif(inputMp4: File, outputGif: File): Boolean {
         if (app.ensureEnginesInitialized().isFailure) return false
         val binary = locateFfmpegBinary(app.applicationContext) ?: return false
@@ -714,7 +868,6 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
             val process = pb.start()
             activeProcess.set(process)
 
-            // Дренаж вывода предотвращает блокировку буфера процесса ffmpeg
             val drainThread = Thread {
                 runCatching { process.inputStream.bufferedReader().use { it.readText() } }
             }.apply { start() }
@@ -737,9 +890,6 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
         }
     }
 
-    /**
-     * Динамически находит исполняемый бинарник ffmpeg в распакованных ресурсах youtubedl-android.
-     */
     private fun locateFfmpegBinary(context: Context): FfmpegBinary? {
         val nativeLibDir = context.applicationInfo.nativeLibraryDir.orEmpty()
         val unpackedRoot = File(context.noBackupFilesDir, "youtubedl-android/packages/ffmpeg")
@@ -792,7 +942,6 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
             .replace("&#39;", "'")
             .trim()
 
-        // Убираем служебные хвостовые ссылки t.co, которые X добавляет к прикреплённому медиа/цитате
         if (hasMediaOrQuote) {
             text = TRAILING_TCO_REGEX.replace(text, "").trim()
         }
@@ -872,6 +1021,8 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
         val authorHandle: String,
         val avatarUrl: String?,
         val text: String,
+        val lang: String?,
+        val preTranslatedText: String?,
         val dateLabel: String?,
         val replyingToHandle: String?,
         val replyingToStatusId: String?,
@@ -889,5 +1040,7 @@ class TwitterExtractor(private val app: App) : ContentExtractor<ParsedLink.Twitt
         private const val MAX_MEDIA_ITEMS = 4
         private const val MAX_GIF_BYTES = 25L * 1024L * 1024L
         private val TRAILING_TCO_REGEX = Regex("""(\s*https?://t\.co/[A-Za-z0-9]+)+$""")
+        private val URL_REGEX = Regex("""https?://\S+""")
+        private val MENTION_REGEX = Regex("""@\w+""")
     }
 }

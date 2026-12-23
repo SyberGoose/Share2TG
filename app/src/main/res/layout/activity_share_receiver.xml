@@ -18,6 +18,7 @@
         android:layout_marginBottom="16dp"
         android:clickable="true"
         android:focusable="true"
+        android:background="#66000000"
         app:cardBackgroundColor="?attr/colorSurfaceContainer"
         app:cardCornerRadius="24dp"
         app:cardElevation="8dp"

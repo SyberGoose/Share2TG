@@ -344,18 +344,18 @@
 
                 <!-- Конвертация X GIF -->
                 <com.google.android.material.materialswitch.MaterialSwitch
-                    android:id="@+id/switchTwitterGif"
+                    android:id="@+id/switchTranslateTwitter"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="14dp"
-                    android:text="Отправлять гифки X как GIF"
+                    android:layout_marginTop="12dp"
+                    android:text="Переводить посты X на русский"
                     android:textColor="?attr/colorOnSurface"
                     android:textSize="14sp" />
 
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="Чтобы анимации из X проигрывались в Telegram сами, а не как обычное видео"
+                    android:text="Автоматически переводит иностранный текст и цитаты в карточках постов X"
                     android:textColor="?attr/colorOnSurfaceVariant"
                     android:textSize="12sp" />
             </LinearLayout>

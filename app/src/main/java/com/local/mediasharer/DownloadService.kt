@@ -103,9 +103,11 @@ class DownloadService : Service() {
             }
             ACTION_START -> {
                 val rawInput = intent.getStringExtra(EXTRA_RAW_INPUT).orEmpty()
+                val requestedTaskId = intent.getLongExtra(EXTRA_TASK_ID, 0L)
+                val taskId = if (requestedTaskId > 0L) requestedTaskId else taskIdGenerator.incrementAndGet()
                 // Обязательный немедленный переход в foreground после вызова startForegroundService
                 enterForeground("Подготовка ссылки...", null)
-                startExtractionTask(rawInput)
+                startExtractionTask(taskId, rawInput)
                 return START_NOT_STICKY
             }
             else -> {
@@ -145,7 +147,7 @@ class DownloadService : Service() {
         super.onDestroy()
     }
 
-    private fun startExtractionTask(rawInput: String) {
+    private fun startExtractionTask(taskId: Long, rawInput: String) {
         // Прерываем предыдущую задачу, если пользователь поделился новой ссылкой до завершения старой
         val (_, prevCancel, prevJob, prevDir) = clearActiveRefs()
         prevCancel?.invoke()
@@ -154,9 +156,7 @@ class DownloadService : Service() {
             serviceScope.launch { App.instance.cacheJanitor.deleteJobDir(prevDir) }
         }
 
-        val taskId = taskIdGenerator.incrementAndGet()
         val parsed = LinkRouter.parse(rawInput)
-
         if (parsed is ParsedLink.Unsupported) {
             DownloadStateBus.update(
                 TaskUiState.Error(
@@ -173,6 +173,14 @@ class DownloadService : Service() {
             is ParsedLink.YouTube -> if (parsed.isShorts) "YouTube Shorts" else "YouTube"
             is ParsedLink.Twitter -> "X (Twitter)"
             is ParsedLink.Unsupported -> "Ссылка"
+        }
+
+        // Регистрируем activeTaskId до запуска корутины, чтобы исключить гонку с isTaskCurrent(taskId)
+        synchronized(jobLock) {
+            activeTaskId = taskId
+            activeJob = null
+            activeCancelAction = null
+            activeJobDir = null
         }
 
         DownloadStateBus.update(
@@ -300,9 +308,16 @@ class DownloadService : Service() {
             }
         }
 
-        synchronized(jobLock) {
-            activeTaskId = taskId
-            activeJob = job
+        val superseded = synchronized(jobLock) {
+            if (activeTaskId == taskId) {
+                activeJob = job
+                false
+            } else {
+                true
+            }
+        }
+        if (superseded) {
+            job.cancel()
         }
     }
 
@@ -427,18 +442,22 @@ class DownloadService : Service() {
         private const val ACTION_START = "com.local.mediasharer.action.START"
         private const val ACTION_CANCEL = "com.local.mediasharer.action.CANCEL"
         private const val EXTRA_RAW_INPUT = "extra_raw_input"
+        private const val EXTRA_TASK_ID = "extra_task_id"
 
         private val taskIdGenerator = AtomicLong(0L)
 
         /**
-         * Запускает обработку ссылки в ForegroundService.
+         * Запускает обработку ссылки в ForegroundService и возвращает уникальный taskId этой задачи.
          */
-        fun start(context: Context, rawInput: String) {
+        fun start(context: Context, rawInput: String): Long {
+            val taskId = taskIdGenerator.incrementAndGet()
             val intent = Intent(context, DownloadService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_RAW_INPUT, rawInput)
+                putExtra(EXTRA_TASK_ID, taskId)
             }
             ContextCompat.startForegroundService(context, intent)
+            return taskId
         }
 
         /**

@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Извлекает YouTube Shorts и короткие видео через встроенный yt-dlp с приоритетом H.264/AAC (MP4),
- * защитой от стримов, контролем размера и автоматическим обновлением движка при сбое парсинга.
+ * защитой от стримов, контролем размера, опциональными cookies и автообновлением движка при сбое парсинга.
  */
 class YouTubeExtractor(private val app: App) : ContentExtractor<ParsedLink.YouTube> {
 
@@ -85,7 +85,8 @@ class YouTubeExtractor(private val app: App) : ContentExtractor<ParsedLink.YouTu
             }
         }
 
-        ExtractionResult.Failure(translateError(firstAttempt.rawError, maxSizeMb))
+        val hasCookies = CookiesManager.hasCookies(app.applicationContext)
+        ExtractionResult.Failure(translateError(firstAttempt.rawError, maxSizeMb, hasCookies))
     }
 
     override fun cancelActive() {
@@ -166,7 +167,6 @@ class YouTubeExtractor(private val app: App) : ContentExtractor<ParsedLink.YouTu
             addOption("--socket-timeout", "15")
             addOption("--retries", "2")
             addOption("--fragment-retries", "2")
-            addOption("--concurrent-fragments", "4")
             addOption("--match-filter", "!is_live & !is_upcoming")
             addOption("--max-filesize", "${maxSizeMb}M")
             // Приоритет H.264 + AAC в MP4 исключает лишнюю перекодировку на CPU и гарантирует плеер в Telegram
@@ -174,6 +174,10 @@ class YouTubeExtractor(private val app: App) : ContentExtractor<ParsedLink.YouTu
             addOption("-S", "res:$maxHeight,vcodec:h264,acodec:aac,ext:mp4:m4a")
             addOption("--merge-output-format", "mp4")
             addOption("-o", outputTemplate)
+
+            CookiesManager.getCookiesFile(app.applicationContext)?.let { cookiesFile ->
+                addOption("--cookies", cookiesFile.absolutePath)
+            }
 
             PrefsStore.parseProxy(app.prefs.proxyUrl)?.let { parsedProxy ->
                 addOption("--proxy", parsedProxy.normalizedUrl)
@@ -196,7 +200,8 @@ class YouTubeExtractor(private val app: App) : ContentExtractor<ParsedLink.YouTu
                 )
             }
             is AttemptOutcome.Failed -> {
-                ExtractionResult.Failure(translateError(attempt.rawError, attempt.maxSizeMb))
+                val hasCookies = CookiesManager.hasCookies(app.applicationContext)
+                ExtractionResult.Failure(translateError(attempt.rawError, attempt.maxSizeMb, hasCookies))
             }
             AttemptOutcome.Cancelled -> ExtractionResult.Cancelled
         }
@@ -265,7 +270,7 @@ class YouTubeExtractor(private val app: App) : ContentExtractor<ParsedLink.YouTu
     /**
      * Преобразует диагностический вывод yt-dlp в краткую причину на русском языке.
      */
-    private fun translateError(rawError: String, maxSizeMb: Int): String {
+    private fun translateError(rawError: String, maxSizeMb: Int, hasCookies: Boolean): String {
         val low = rawError.lowercase()
         return when {
             "max-filesize" in low || "larger than max" in low ->
@@ -274,8 +279,13 @@ class YouTubeExtractor(private val app: App) : ContentExtractor<ParsedLink.YouTu
                 "Прямые трансляции и запланированные эфиры не поддерживаются."
             "private video" in low || "video unavailable" in low || "has been removed" in low ->
                 "Видео недоступно, удалено или имеет закрытый доступ."
-            "sign in to confirm" in low || "confirm your age" in low || "not a bot" in low ->
-                "YouTube запросил проверку (возрастное ограничение или защита от ботов). Попробуйте сменить сервер VPN."
+            "sign in to confirm" in low || "confirm your age" in low || "not a bot" in low -> {
+                if (hasCookies) {
+                    "YouTube запросил проверку (защита от ботов или 18+). Обновите cookies.txt или смените сервер VPN."
+                } else {
+                    "YouTube запросил проверку (защита от ботов или 18+). Смените сервер VPN или подключите cookies.txt в разделе «Сеть и прокси»."
+                }
+            }
             "proxy" in low || "socks" in low ->
                 "Ошибка подключения через прокси. Проверьте адрес и порт прокси в настройках."
             "timed out" in low || "unable to download webpage" in low || "connection" in low ||
@@ -296,7 +306,7 @@ class YouTubeExtractor(private val app: App) : ContentExtractor<ParsedLink.YouTu
         private val SUPPORTED_VIDEO_EXTENSIONS = setOf("mp4", "mkv", "webm", "mov", "m4v")
 
         /**
-         * Ручное обновление движка yt-dlp из экрана настроек (Этап 5).
+         * Ручное обновление движка yt-dlp из экрана настроек.
          */
         suspend fun updateEngineNow(app: App): Result<String> = withContext(Dispatchers.IO) {
             if (!app.isNetworkAvailable()) {
