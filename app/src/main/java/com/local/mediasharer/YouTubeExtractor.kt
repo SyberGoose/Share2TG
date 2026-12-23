@@ -156,7 +156,6 @@ class YouTubeExtractor(private val app: App) : ContentExtractor<ParsedLink.YouTu
         canonicalUrl: String,
         jobDir: File,
         maxSizeMb: Int
-        addOption("--concurrent-fragments", "4")
     ): YoutubeDLRequest {
         val maxHeight = app.prefs.videoQuality.maxHeight
         val outputTemplate = File(jobDir, "video.%(ext)s").absolutePath
@@ -167,6 +166,7 @@ class YouTubeExtractor(private val app: App) : ContentExtractor<ParsedLink.YouTu
             addOption("--socket-timeout", "15")
             addOption("--retries", "2")
             addOption("--fragment-retries", "2")
+            addOption("--concurrent-fragments", "4")
             addOption("--match-filter", "!is_live & !is_upcoming")
             addOption("--max-filesize", "${maxSizeMb}M")
             // Приоритет H.264 + AAC в MP4 исключает лишнюю перекодировку на CPU и гарантирует плеер в Telegram
