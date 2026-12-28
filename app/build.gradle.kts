@@ -25,10 +25,11 @@ android {
         // Идентификатор публичного репозитория GitHub для встроенной проверки обновлений
         buildConfigField("String", "GITHUB_REPO", "\"SyberGoose/Share2TG\"")
 
-        // Ограничение сборки архитектурой arm64-v8a для снижения веса APK
+                // Поддержка 64-битных и 32-битных устройств Android (включая Galaxy A13 SM-A135F)
         ndk {
-            abiFilters += "arm64-v8a"
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
+
     }
 
     if (releaseKeystoreFile != null) {

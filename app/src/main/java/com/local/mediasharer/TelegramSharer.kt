@@ -21,12 +21,19 @@ sealed class SharePayload {
     data class SingleFile(
         val file: File,
         val mimeType: String,
+        val captionText: String? = null,
         override val clipboardFallbackText: String? = null
     ) : SharePayload()
 
     data class MultipleFiles(
         val files: List<File>,
         val mimeType: String,
+        val captionText: String? = null,
+        override val clipboardFallbackText: String? = null
+    ) : SharePayload()
+
+    data class TextOnly(
+        val text: String,
         override val clipboardFallbackText: String? = null
     ) : SharePayload()
 }
@@ -40,25 +47,22 @@ sealed class ShareResult {
 }
 
 /**
- * Передаёт готовые файлы из приватного кэша в официальный клиент Telegram (или системное меню)
- * через FileProvider без доступа к общему хранилищу устройства.
+ * Передаёт готовые файлы (с опциональной текстовой подписью) или чистый текст в официальный
+ * клиент Telegram через FileProvider без доступа к общему хранилищу устройства.
  */
 object TelegramSharer {
 
-    // Порядок проверки официальных клиентов: Google Play и прямая сборка с telegram.org
     private val OFFICIAL_TELEGRAM_PACKAGES = listOf(
         "org.telegram.messenger",
         "org.telegram.messenger.web"
     )
 
-    /**
-     * Формирует системный Intent, выдаёт временные права на чтение файлов и запускает экран выбора чата.
-     */
     fun share(context: Context, payload: SharePayload, shareTarget: ShareTarget): ShareResult {
         val intent = when (payload) {
             is SharePayload.SingleFile -> buildSingleIntent(context, payload)
             is SharePayload.MultipleFiles -> buildMultipleIntent(context, payload)
-        } ?: return ShareResult.Error("Не найдены готовые файлы для отправки.")
+            is SharePayload.TextOnly -> buildTextIntent(payload)
+        } ?: return ShareResult.Error("Не найдены готовые данные для отправки.")
 
         var copiedToClipboard = false
         payload.clipboardFallbackText?.takeIf { it.isNotBlank() }?.let { fallbackText ->
@@ -92,9 +96,6 @@ object TelegramSharer {
         }
     }
 
-    /**
-     * Возвращает имя пакета установленного официального Telegram или null, если клиент не найден.
-     */
     fun findInstalledTelegramPackage(context: Context): String? {
         val pm = context.packageManager
         return OFFICIAL_TELEGRAM_PACKAGES.firstOrNull { pkg -> isPackageInstalled(pm, pkg) }
@@ -107,6 +108,9 @@ object TelegramSharer {
         return Intent(Intent.ACTION_SEND).apply {
             type = payload.mimeType
             putExtra(Intent.EXTRA_STREAM, uri)
+            payload.captionText?.takeIf { it.isNotBlank() }?.let { caption ->
+                putExtra(Intent.EXTRA_TEXT, caption)
+            }
             clipData = ClipData.newUri(context.contentResolver, "Share2TG", uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
@@ -116,16 +120,22 @@ object TelegramSharer {
         val validFiles = payload.files.filter { it.exists() && it.length() > 0L }
         if (validFiles.isEmpty()) return null
 
-        // Если в списке остался один файл, используем стандартный ACTION_SEND для стабильности
         if (validFiles.size == 1) {
             val singleMime = guessMimeType(validFiles.first())
-            return buildSingleIntent(context, SharePayload.SingleFile(validFiles.first(), singleMime))
+            return buildSingleIntent(
+                context,
+                SharePayload.SingleFile(
+                    file = validFiles.first(),
+                    mimeType = singleMime,
+                    captionText = payload.captionText,
+                    clipboardFallbackText = payload.clipboardFallbackText
+                )
+            )
         }
 
         val uris = ArrayList<Uri>(validFiles.size)
         validFiles.forEach { uris += fileToContentUri(context, it) }
 
-        // ClipData со всеми URI обязателен на Android 10+, чтобы получатель получил права чтения на каждый файл альбома
         val clip = ClipData.newUri(context.contentResolver, "Share2TG", uris.first())
         for (i in 1 until uris.size) {
             clip.addItem(ClipData.Item(uris[i]))
@@ -134,8 +144,20 @@ object TelegramSharer {
         return Intent(Intent.ACTION_SEND_MULTIPLE).apply {
             type = payload.mimeType
             putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+            payload.captionText?.takeIf { it.isNotBlank() }?.let { caption ->
+                putExtra(Intent.EXTRA_TEXT, caption)
+            }
             clipData = clip
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    }
+
+    private fun buildTextIntent(payload: SharePayload.TextOnly): Intent? {
+        val clean = payload.text.trim()
+        if (clean.isEmpty()) return null
+        return Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, clean)
         }
     }
 

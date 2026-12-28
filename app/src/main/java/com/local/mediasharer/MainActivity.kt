@@ -26,9 +26,8 @@ import okhttp3.Request
 import java.util.Locale
 
 /**
- * Главный экран приложения: ручной запуск обработки ссылки, базовые настройки,
- * обновление движка, контроль кэша, свёрнутый блок прокси + cookies YouTube
- * и ненавязчивый блок обновлений приложения через GitHub Releases.
+ * Главный экран приложения: ручной запуск обработки ссылки, пресеты YouTube и X,
+ * обновление движка, контроль кэша, прокси/cookies и модуль обновлений из GitHub Releases.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -44,12 +43,10 @@ class MainActivity : AppCompatActivity() {
     private var availableRelease: ReleaseInfo? = null
     private var pendingInstallAfterPermission: Boolean = false
 
-    // Запрос разрешения на показ уведомления прогресса (Android 13+); сервис работает и при отказе
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { /* Результат не блокирует работу приложения */ }
 
-    // Возврат из системных настроек после выдачи права «Установка неизвестных приложений»
     private val installPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) {
@@ -63,7 +60,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // Системный выбор файла cookies.txt без запроса разрешений на хранилище
     private val cookiesPickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
@@ -83,7 +79,6 @@ class MainActivity : AppCompatActivity() {
         setupListeners()
         requestNotificationPermissionIfNeeded()
 
-        // Тихая автопроверка обновлений выполняется не чаще раза в 24 часа и только при открытии главного экрана
         if (savedInstanceState == null && App.instance.prefs.isScheduledAppUpdateCheckDue()) {
             checkForAppUpdates(userInitiated = false)
         }
@@ -133,6 +128,14 @@ class MainActivity : AppCompatActivity() {
             ShareTarget.SYSTEM_CHOOSER -> binding.toggleTarget.check(R.id.btnTargetChooser)
         }
 
+        when (prefs.twitterTextMode) {
+            TwitterTextMode.CARD -> binding.toggleTwitterText.check(R.id.btnTwitterTextCard)
+            TwitterTextMode.CAPTION -> binding.toggleTwitterText.check(R.id.btnTwitterTextCaption)
+            TwitterTextMode.NONE -> binding.toggleTwitterText.check(R.id.btnTwitterTextNone)
+        }
+
+        binding.switchIncludeQuoteMedia.isChecked = prefs.includeQuoteMedia
+        binding.switchTwitterComposer.isChecked = prefs.showTwitterComposer
         binding.switchTwitterGif.isChecked = prefs.convertTwitterGif
         binding.switchTranslateTwitter.isChecked = prefs.translateTwitterToRu
         binding.switchAutoUpdate.isChecked = prefs.autoUpdateEngine
@@ -191,6 +194,23 @@ class MainActivity : AppCompatActivity() {
             updateTelegramHint()
         }
 
+        binding.toggleTwitterText.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            prefs.twitterTextMode = when (checkedId) {
+                R.id.btnTwitterTextCaption -> TwitterTextMode.CAPTION
+                R.id.btnTwitterTextNone -> TwitterTextMode.NONE
+                else -> TwitterTextMode.CARD
+            }
+        }
+
+        binding.switchIncludeQuoteMedia.setOnCheckedChangeListener { _, isChecked ->
+            prefs.includeQuoteMedia = isChecked
+        }
+
+        binding.switchTwitterComposer.setOnCheckedChangeListener { _, isChecked ->
+            prefs.showTwitterComposer = isChecked
+        }
+
         binding.switchTwitterGif.setOnCheckedChangeListener { _, isChecked ->
             prefs.convertTwitterGif = isChecked
         }
@@ -210,7 +230,6 @@ class MainActivity : AppCompatActivity() {
         binding.btnSaveProxy.setOnClickListener { saveProxySetting() }
         binding.btnTestProxy.setOnClickListener { testProxyConnectivity() }
 
-        // Управление cookies YouTube
         binding.btnImportCookies.setOnClickListener {
             cookiesPickerLauncher.launch(arrayOf("*/*"))
         }
@@ -261,14 +280,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderTaskState(state: TaskUiState) {
         when (state) {
-            is TaskUiState.Idle -> {
-                hideProgressUi()
-            }
+            is TaskUiState.Idle -> hideProgressUi()
             is TaskUiState.Running -> {
                 binding.tvMainError.visibility = View.GONE
                 binding.progressContainer.visibility = View.VISIBLE
                 binding.btnDownload.isEnabled = false
-                // Блокируем ручную очистку кэша, пока идёт активная загрузка
                 binding.btnClearCache.isEnabled = false
                 binding.tvProgressStage.text = "${state.sourceLabel}: ${state.stageText}"
                 updateProgressIndicator(state.progressPercent)

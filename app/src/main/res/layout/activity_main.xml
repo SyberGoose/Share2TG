@@ -13,7 +13,6 @@
         android:orientation="vertical"
         android:padding="16dp">
 
-        <!-- Заголовок и краткая подсказка по основному сценарию -->
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -97,7 +96,6 @@
                         android:text="Скачать в TG" />
                 </LinearLayout>
 
-                <!-- Встроенный прогресс активной задачи -->
                 <LinearLayout
                     android:id="@+id/progressContainer"
                     android:layout_width="match_parent"
@@ -142,7 +140,7 @@
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Блок 2: Основные настройки -->
+        <!-- Блок 2: Основные настройки и пресеты X -->
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -166,7 +164,6 @@
                     android:textSize="16sp"
                     android:textStyle="bold" />
 
-                <!-- Качество видео -->
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -219,7 +216,6 @@
                         android:textSize="13sp" />
                 </com.google.android.material.button.MaterialButtonToggleGroup>
 
-                <!-- Лимит размера -->
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -286,7 +282,6 @@
                         android:textSize="13sp" />
                 </com.google.android.material.button.MaterialButtonToggleGroup>
 
-                <!-- Куда отправлять -->
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -341,12 +336,110 @@
                     android:textSize="12sp"
                     android:visibility="gone" />
 
-                <!-- Конвертация X GIF -->
+                <!-- Пресет текста для постов X -->
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="16dp"
+                    android:text="Текст постов X (по умолчанию)"
+                    android:textColor="?attr/colorOnSurface"
+                    android:textSize="14sp" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Карточка — отдельной картинкой; Подпись — текстом к видео в Telegram; Без текста — только медиа"
+                    android:textColor="?attr/colorOnSurfaceVariant"
+                    android:textSize="12sp" />
+
+                <com.google.android.material.button.MaterialButtonToggleGroup
+                    android:id="@+id/toggleTwitterText"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    app:selectionRequired="true"
+                    app:singleSelection="true">
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnTwitterTextCard"
+                        style="?attr/materialButtonOutlinedStyle"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:minWidth="0dp"
+                        android:paddingStart="4dp"
+                        android:paddingEnd="4dp"
+                        android:text="Карточка"
+                        android:textSize="12sp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnTwitterTextCaption"
+                        style="?attr/materialButtonOutlinedStyle"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:minWidth="0dp"
+                        android:paddingStart="4dp"
+                        android:paddingEnd="4dp"
+                        android:text="Подпись"
+                        android:textSize="12sp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnTwitterTextNone"
+                        style="?attr/materialButtonOutlinedStyle"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:minWidth="0dp"
+                        android:paddingStart="4dp"
+                        android:paddingEnd="4dp"
+                        android:text="Без текста"
+                        android:textSize="12sp" />
+                </com.google.android.material.button.MaterialButtonToggleGroup>
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/switchIncludeQuoteMedia"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="14dp"
+                    android:text="Скачивать медиа из цитат X"
+                    android:textColor="?attr/colorOnSurface"
+                    android:textSize="14sp" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Извлекает все видео, GIF и фото из цитируемого твита вместо одной статичной миниатюры"
+                    android:textColor="?attr/colorOnSurfaceVariant"
+                    android:textSize="12sp" />
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/switchTwitterComposer"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:text="Конструктор перед отправкой X"
+                    android:textColor="?attr/colorOnSurface"
+                    android:textSize="14sp" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Если выключено — отправляет сразу по пресетам; если включено — даёт вручную выбрать файлы и текст"
+                    android:textColor="?attr/colorOnSurfaceVariant"
+                    android:textSize="12sp" />
+
                 <com.google.android.material.materialswitch.MaterialSwitch
                     android:id="@+id/switchTwitterGif"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="14dp"
+                    android:layout_marginTop="12dp"
                     android:text="Отправлять гифки X как GIF"
                     android:textColor="?attr/colorOnSurface"
                     android:textSize="14sp" />
@@ -358,7 +451,6 @@
                     android:textColor="?attr/colorOnSurfaceVariant"
                     android:textSize="12sp" />
 
-                <!-- Автоперевод текста X на русский -->
                 <com.google.android.material.materialswitch.MaterialSwitch
                     android:id="@+id/switchTranslateTwitter"
                     android:layout_width="match_parent"
@@ -371,7 +463,7 @@
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="Автоматически переводит иностранный текст и цитаты в карточках постов X"
+                    android:text="Автоматически переводит иностранный текст и цитаты в постах X"
                     android:textColor="?attr/colorOnSurfaceVariant"
                     android:textSize="12sp" />
             </LinearLayout>
@@ -591,7 +683,6 @@
                         android:textSize="12sp"
                         android:visibility="gone" />
 
-                    <!-- Управление файлом cookies.txt для обхода антибот-проверок YouTube -->
                     <View
                         android:layout_width="match_parent"
                         android:layout_height="1dp"
@@ -668,7 +759,7 @@
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Блок 5: Обновления приложения и список изменений -->
+        <!-- Блок 5: Обновления приложения -->
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -704,7 +795,7 @@
                         android:id="@+id/tvAppVersion"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="v1.0.0"
+                        android:text="v1.1.0"
                         android:textColor="?attr/colorOnSurfaceVariant"
                         android:textSize="13sp" />
                 </LinearLayout>
@@ -718,7 +809,6 @@
                     android:textColor="?attr/colorOnSurfaceVariant"
                     android:textSize="12sp" />
 
-                <!-- Список изменений: новой версии (если доступна) или текущей установленной -->
                 <LinearLayout
                     android:id="@+id/updateNotesContainer"
                     android:layout_width="match_parent"
@@ -745,7 +835,6 @@
                         android:textSize="12sp" />
                 </LinearLayout>
 
-                <!-- Прогресс скачивания APK -->
                 <LinearLayout
                     android:id="@+id/updateProgressContainer"
                     android:layout_width="match_parent"

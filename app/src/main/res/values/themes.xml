@@ -3,10 +3,10 @@
     <!-- Основная тема приложения на базе Material 3 с поддержкой системной тёмной темы -->
     <style name="Theme.Share2TG" parent="Theme.Material3.DayNight.NoActionBar" />
 
-    <!-- Прозрачная тема для всплывающей шторки: системное затемнение отключено во избежание сбоев и двойного слоя -->
+    <!-- Полностью непрозрачная тема экрана приёма ссылок (устраняет прозрачность и артефакты гибкого окна) -->
     <style name="Theme.Share2TG.Transparent" parent="Theme.Material3.DayNight.NoActionBar">
-        <item name="android:windowIsTranslucent">true</item>
-        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowIsTranslucent">false</item>
+        <item name="android:windowBackground">?attr/colorSurface</item>
         <item name="android:windowContentOverlay">@null</item>
         <item name="android:windowNoTitle">true</item>
         <item name="android:backgroundDimEnabled">false</item>

@@ -54,7 +54,7 @@ data class ParsedProxy(
 )
 
 /**
- * Хранилище пользовательских настроек и метаданных обновлений на базе SharedPreferences.
+ * Хранилище пользовательских настроек, пресетов X и метаданных обновлений на базе SharedPreferences.
  */
 class PrefsStore(context: Context) {
 
@@ -82,6 +82,21 @@ class PrefsStore(context: Context) {
         get() = prefs.getBoolean(KEY_TRANSLATE_TWITTER_TO_RU, true)
         set(value) = prefs.edit().putBoolean(KEY_TRANSLATE_TWITTER_TO_RU, value).apply()
 
+    // Пресет способа передачи текста поста X: PNG-карточка, текстовая подпись Telegram или без текста
+    var twitterTextMode: TwitterTextMode
+        get() = TwitterTextMode.fromName(prefs.getString(KEY_TWITTER_TEXT_MODE, null))
+        set(value) = prefs.edit().putString(KEY_TWITTER_TEXT_MODE, value.name).apply()
+
+    // Извлекать видео, GIF и фото из цитируемых твитов и родительских ответов
+    var includeQuoteMedia: Boolean
+        get() = prefs.getBoolean(KEY_INCLUDE_QUOTE_MEDIA, true)
+        set(value) = prefs.edit().putBoolean(KEY_INCLUDE_QUOTE_MEDIA, value).apply()
+
+    // По умолчанию выключен (отправка сразу по пресетам); при включении открывает конструктор перед загрузкой X
+    var showTwitterComposer: Boolean
+        get() = prefs.getBoolean(KEY_SHOW_TWITTER_COMPOSER, false)
+        set(value) = prefs.edit().putBoolean(KEY_SHOW_TWITTER_COMPOSER, value).apply()
+
     var autoUpdateEngine: Boolean
         get() = prefs.getBoolean(KEY_AUTO_UPDATE_ENGINE, true)
         set(value) = prefs.edit().putBoolean(KEY_AUTO_UPDATE_ENGINE, value).apply()
@@ -100,37 +115,25 @@ class PrefsStore(context: Context) {
         get() = prefs.getLong(KEY_LAST_APP_UPDATE_CHECK_MS, 0L)
         set(value) = prefs.edit().putLong(KEY_LAST_APP_UPDATE_CHECK_MS, value).apply()
 
-    // Код версии, для которой всплывающий диалог обновления уже был показан (защита от навязчивости)
+    // Код версии, для которой всплывающий диалог обновления уже был показан
     var notifiedVersionCode: Int
         get() = prefs.getInt(KEY_NOTIFIED_VERSION_CODE, 0)
         set(value) = prefs.edit().putInt(KEY_NOTIFIED_VERSION_CODE, value).apply()
 
-    /**
-     * Проверяет, пора ли выполнить плановую фоновую проверку обновлений движка yt-dlp (раз в 7 дней).
-     */
     fun isScheduledEngineUpdateDue(nowMs: Long = System.currentTimeMillis()): Boolean {
         if (!autoUpdateEngine) return false
         return nowMs - lastEngineUpdateMs >= ENGINE_UPDATE_INTERVAL_MS
     }
 
-    /**
-     * Проверяет, пора ли выполнить тихую проверку обновлений самого приложения (не чаще 1 раза в 24 часа).
-     */
     fun isScheduledAppUpdateCheckDue(nowMs: Long = System.currentTimeMillis()): Boolean {
         return nowMs - lastAppUpdateCheckMs >= APP_UPDATE_CHECK_INTERVAL_MS
     }
 
-    /**
-     * Возвращает кэшированный список изменений для указанной установленной версии (для офлайн-показа).
-     */
     fun getCachedReleaseNotes(versionCode: Int): String? {
         if (prefs.getInt(KEY_CACHED_RELEASE_VERSION_CODE, 0) != versionCode) return null
         return prefs.getString(KEY_CACHED_RELEASE_NOTES, null)?.takeIf { it.isNotBlank() }
     }
 
-    /**
-     * Сохраняет список изменений текущей установленной версии.
-     */
     fun saveCachedReleaseNotes(versionCode: Int, notes: String) {
         prefs.edit()
             .putInt(KEY_CACHED_RELEASE_VERSION_CODE, versionCode)
@@ -145,6 +148,9 @@ class PrefsStore(context: Context) {
         private const val KEY_SHARE_TARGET = "share_target"
         private const val KEY_CONVERT_TWITTER_GIF = "convert_twitter_gif"
         private const val KEY_TRANSLATE_TWITTER_TO_RU = "translate_twitter_to_ru"
+        private const val KEY_TWITTER_TEXT_MODE = "twitter_text_mode"
+        private const val KEY_INCLUDE_QUOTE_MEDIA = "include_quote_media"
+        private const val KEY_SHOW_TWITTER_COMPOSER = "show_twitter_composer"
         private const val KEY_AUTO_UPDATE_ENGINE = "auto_update_engine"
         private const val KEY_LAST_ENGINE_UPDATE_MS = "last_engine_update_ms"
         private const val KEY_PROXY_URL = "proxy_url"
@@ -155,10 +161,6 @@ class PrefsStore(context: Context) {
         private const val ENGINE_UPDATE_INTERVAL_MS = 7L * 24 * 60 * 60 * 1000
         private const val APP_UPDATE_CHECK_INTERVAL_MS = 24L * 60 * 60 * 1000
 
-        /**
-         * Разбирает строку прокси вида http://127.0.0.1:10809 или socks5://127.0.0.1:10808.
-         * Возвращает null для пустой или некорректной строки.
-         */
         fun parseProxy(raw: String): ParsedProxy? {
             val trimmed = raw.trim()
             if (trimmed.isEmpty()) return null
@@ -187,9 +189,6 @@ class PrefsStore(context: Context) {
             }
         }
 
-        /**
-         * Валидирует пользовательский ввод в настройках прокси: пустая строка считается валидной (прокси выключен).
-         */
         fun isProxyInputValid(raw: String): Boolean {
             val trimmed = raw.trim()
             return trimmed.isEmpty() || parseProxy(trimmed) != null

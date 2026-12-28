@@ -73,7 +73,7 @@ object DownloadStateBus {
 
 /**
  * Кратковременный ForegroundService (dataSync), защищающий загрузку от остановки ОС при сворачивании
- * или блокировке экрана. После выдачи результата, ошибки или отмены немедленно завершает сам себя.
+ * или блокировке экрана. Поддерживает прямой запуск по ссылке и выполнение выбранного плана конструктора X.
  */
 class DownloadService : Service() {
 
@@ -105,9 +105,15 @@ class DownloadService : Service() {
                 val rawInput = intent.getStringExtra(EXTRA_RAW_INPUT).orEmpty()
                 val requestedTaskId = intent.getLongExtra(EXTRA_TASK_ID, 0L)
                 val taskId = if (requestedTaskId > 0L) requestedTaskId else taskIdGenerator.incrementAndGet()
-                // Обязательный немедленный переход в foreground после вызова startForegroundService
                 enterForeground("Подготовка ссылки...", null)
                 startExtractionTask(taskId, rawInput)
+                return START_NOT_STICKY
+            }
+            ACTION_START_TWITTER_PLAN -> {
+                val requestedTaskId = intent.getLongExtra(EXTRA_TASK_ID, 0L)
+                val taskId = if (requestedTaskId > 0L) requestedTaskId else taskIdGenerator.incrementAndGet()
+                enterForeground("Загрузка выбранных файлов X...", null)
+                startPlannedTwitterTask(taskId)
                 return START_NOT_STICKY
             }
             else -> {
@@ -117,9 +123,6 @@ class DownloadService : Service() {
         }
     }
 
-    /**
-     * Защитный обработчик системного таймаута dataSync ForegroundService на Android 15+.
-     */
     override fun onTimeout(startId: Int, fgsType: Int) {
         val (taskId, cancelAction, job, jobDir) = clearActiveRefs()
         cancelAction?.invoke()
@@ -148,13 +151,7 @@ class DownloadService : Service() {
     }
 
     private fun startExtractionTask(taskId: Long, rawInput: String) {
-        // Прерываем предыдущую задачу, если пользователь поделился новой ссылкой до завершения старой
-        val (_, prevCancel, prevJob, prevDir) = clearActiveRefs()
-        prevCancel?.invoke()
-        prevJob?.cancel()
-        if (prevDir != null) {
-            serviceScope.launch { App.instance.cacheJanitor.deleteJobDir(prevDir) }
-        }
+        cancelPreviousTask()
 
         val parsed = LinkRouter.parse(rawInput)
         if (parsed is ParsedLink.Unsupported) {
@@ -175,7 +172,56 @@ class DownloadService : Service() {
             is ParsedLink.Unsupported -> "Ссылка"
         }
 
-        // Регистрируем activeTaskId до запуска корутины, чтобы исключить гонку с isTaskCurrent(taskId)
+        launchManagedTask(taskId, sourceLabel, rawInput) { jobDir, progressCallback ->
+            when (parsed) {
+                is ParsedLink.YouTube -> {
+                    val extractor = YouTubeExtractor(App.instance)
+                    registerActiveState(taskId, jobDir) { extractor.cancelActive() }
+                    extractor.extract(parsed, jobDir, progressCallback)
+                }
+                is ParsedLink.Twitter -> {
+                    val extractor = TwitterExtractor(App.instance)
+                    registerActiveState(taskId, jobDir) { extractor.cancelActive() }
+                    extractor.extract(parsed, jobDir, progressCallback)
+                }
+                is ParsedLink.Unsupported -> ExtractionResult.Failure(parsed.reason)
+            }
+        }
+    }
+
+    private fun startPlannedTwitterTask(taskId: Long) {
+        cancelPreviousTask()
+
+        val pending = PendingTwitterPlans.take(taskId)
+        if (pending == null) {
+            DownloadStateBus.update(
+                TaskUiState.Error(
+                    taskId = taskId,
+                    rawInput = "",
+                    message = "План загрузки устарел. Повторите отправку ссылки."
+                )
+            )
+            finishForegroundAndStop()
+            return
+        }
+
+        val (inspected, plan) = pending
+        launchManagedTask(taskId, "X (Twitter)", inspected.link.canonicalUrl) { jobDir, progressCallback ->
+            val extractor = TwitterExtractor(App.instance)
+            registerActiveState(taskId, jobDir) { extractor.cancelActive() }
+            extractor.executePlan(inspected, plan, jobDir, progressCallback)
+        }
+    }
+
+    /**
+     * Общий потокобезопасный конвейер запуска фоновой задачи, обновления уведомления и очистки кэша.
+     */
+    private fun launchManagedTask(
+        taskId: Long,
+        sourceLabel: String,
+        rawInput: String,
+        runner: suspend (File, (ExtractionProgress) -> Unit) -> ExtractionResult
+    ) {
         synchronized(jobLock) {
             activeTaskId = taskId
             activeJob = null
@@ -197,50 +243,21 @@ class DownloadService : Service() {
             var jobDir: File? = null
             try {
                 jobDir = App.instance.cacheJanitor.createJobDir()
-                val result = when (parsed) {
-                    is ParsedLink.YouTube -> {
-                        val extractor = YouTubeExtractor(App.instance)
-                        registerActiveState(taskId, jobDir) { extractor.cancelActive() }
-                        extractor.extract(parsed, jobDir) { progress ->
-                            if (!isTaskCurrent(taskId)) return@extract
-                            DownloadStateBus.update(
-                                TaskUiState.Running(
-                                    taskId = taskId,
-                                    sourceLabel = sourceLabel,
-                                    stageText = progress.stageText,
-                                    progressPercent = progress.progressPercent
-                                )
-                            )
-                            updateNotification(
-                                text = "$sourceLabel — ${progress.stageText}",
-                                progressPercent = progress.progressPercent,
-                                force = false
-                            )
-                        }
-                    }
-                    is ParsedLink.Twitter -> {
-                        val extractor = TwitterExtractor(App.instance)
-                        registerActiveState(taskId, jobDir) { extractor.cancelActive() }
-                        extractor.extract(parsed, jobDir) { progress ->
-                            if (!isTaskCurrent(taskId)) return@extract
-                            DownloadStateBus.update(
-                                TaskUiState.Running(
-                                    taskId = taskId,
-                                    sourceLabel = sourceLabel,
-                                    stageText = progress.stageText,
-                                    progressPercent = progress.progressPercent
-                                )
-                            )
-                            updateNotification(
-                                text = "$sourceLabel — ${progress.stageText}",
-                                progressPercent = progress.progressPercent,
-                                force = false
-                            )
-                        }
-                    }
-                    is ParsedLink.Unsupported -> {
-                        ExtractionResult.Failure(parsed.reason)
-                    }
+                val result = runner(jobDir) { progress ->
+                    if (!isTaskCurrent(taskId)) return@runner
+                    DownloadStateBus.update(
+                        TaskUiState.Running(
+                            taskId = taskId,
+                            sourceLabel = sourceLabel,
+                            stageText = progress.stageText,
+                            progressPercent = progress.progressPercent
+                        )
+                    )
+                    updateNotification(
+                        text = "$sourceLabel — ${progress.stageText}",
+                        progressPercent = progress.progressPercent,
+                        force = false
+                    )
                 }
 
                 if (!isTaskCurrent(taskId)) {
@@ -321,8 +338,19 @@ class DownloadService : Service() {
         }
     }
 
+    private fun cancelPreviousTask() {
+        val (prevTaskId, prevCancel, prevJob, prevDir) = clearActiveRefs()
+        if (prevTaskId != 0L) PendingTwitterPlans.remove(prevTaskId)
+        prevCancel?.invoke()
+        prevJob?.cancel()
+        if (prevDir != null) {
+            serviceScope.launch { App.instance.cacheJanitor.deleteJobDir(prevDir) }
+        }
+    }
+
     private fun handleCancelRequest() {
         val (cancelledTaskId, cancelAction, job, jobDir) = clearActiveRefs()
+        if (cancelledTaskId != 0L) PendingTwitterPlans.remove(cancelledTaskId)
         cancelAction?.invoke()
         job?.cancel()
         if (jobDir != null) {
@@ -440,15 +468,13 @@ class DownloadService : Service() {
         private const val NOTIFICATION_THROTTLE_MS = 400L
 
         private const val ACTION_START = "com.local.mediasharer.action.START"
+        private const val ACTION_START_TWITTER_PLAN = "com.local.mediasharer.action.START_TWITTER_PLAN"
         private const val ACTION_CANCEL = "com.local.mediasharer.action.CANCEL"
         private const val EXTRA_RAW_INPUT = "extra_raw_input"
         private const val EXTRA_TASK_ID = "extra_task_id"
 
         private val taskIdGenerator = AtomicLong(0L)
 
-        /**
-         * Запускает обработку ссылки в ForegroundService и возвращает уникальный taskId этой задачи.
-         */
         fun start(context: Context, rawInput: String): Long {
             val taskId = taskIdGenerator.incrementAndGet()
             val intent = Intent(context, DownloadService::class.java).apply {
@@ -460,9 +486,17 @@ class DownloadService : Service() {
             return taskId
         }
 
-        /**
-         * Отправляет сигнал отмены активной задачи.
-         */
+        fun startWithTwitterPlan(context: Context, inspected: InspectedTweet, plan: TwitterSharePlan): Long {
+            val taskId = taskIdGenerator.incrementAndGet()
+            PendingTwitterPlans.put(taskId, inspected, plan)
+            val intent = Intent(context, DownloadService::class.java).apply {
+                action = ACTION_START_TWITTER_PLAN
+                putExtra(EXTRA_TASK_ID, taskId)
+            }
+            ContextCompat.startForegroundService(context, intent)
+            return taskId
+        }
+
         fun cancel(context: Context) {
             val intent = Intent(context, DownloadService::class.java).apply {
                 action = ACTION_CANCEL
